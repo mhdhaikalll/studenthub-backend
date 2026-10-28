@@ -3,7 +3,8 @@ import { JwtModuleOptions } from '@nestjs/jwt';
 const PLACEHOLDER = 'dev-only-jwt-secret-change-me';
 const MIN_SECRET_LENGTH = 16;
 
-export function jwtOptions(): JwtModuleOptions {
+// One source of truth, so HTTP guards and socket handshakes verify the same secret.
+export function jwtSecret(): string {
   const secret = process.env.JWT_SECRET;
 
   if (!secret) {
@@ -18,8 +19,12 @@ export function jwtOptions(): JwtModuleOptions {
     );
   }
 
+  return secret;
+}
+
+export function jwtOptions(): JwtModuleOptions {
   return {
-    secret,
+    secret: jwtSecret(),
     signOptions: {
       expiresIn: (process.env.JWT_EXPIRES_IN ??
         '7d') as `${number}${'s' | 'm' | 'h' | 'd'}`,

@@ -1,56 +1,82 @@
 import { PersonalizationService } from './personalization.service';
 import { PrismaService } from '../prisma/prisma.service';
 
-const service = new PersonalizationService({} as PrismaService);
+function withReads(reject = false) {
+  const prisma = {
+    user: {
+      findUnique: jest.fn().mockResolvedValue({ interest: ['#Web Dev'] }),
+    },
+    discussion: { findMany: jest.fn().mockResolvedValue([]) },
+    resource: { findMany: jest.fn().mockResolvedValue([]) },
+    discussionVote: { findMany: jest.fn().mockResolvedValue([]) },
+    resourceBookmark: { findMany: jest.fn().mockResolvedValue([]) },
+    resourceDownload: { findMany: jest.fn().mockResolvedValue([]) },
+    workspaceMember: { findMany: jest.fn().mockResolvedValue([]) },
+    mentoringProfile: { findUnique: jest.fn().mockResolvedValue(null) },
+    $transaction: jest
+      .fn()
+      .mockImplementation((reads: Promise<unknown>[]) =>
+        reject ? Promise.reject(new Error('db down')) : Promise.all(reads),
+      ),
+  };
+  return {
+    prisma,
+    service: new PersonalizationService(prisma as unknown as PrismaService),
+  };
+}
 
-describe('PersonalizationService.tagScore', () => {
-  it('weights the first tag most strongly and caps at 1', () => {
-    const affinity = new Map([['web-dev', 1]]);
-    expect(service.tagScore(['web-dev'], affinity)).toBe(1);
-    expect(service.tagScore(['web-dev', 'web-dev'], affinity)).toBe(1);
-    expect(service.tagScore(['other', 'web-dev'], affinity)).toBeCloseTo(
-      0.8,
-      5,
+describe('PersonalizationService.affinityFor', () => {
+  it('issues bounded reads and normalizes interests', async () => {
+    const { service } = withReads();
+    await expect(service.affinityFor('u1')).resolves.toEqual(
+      new Map([['web-dev', 1]]),
     );
   });
 
-  it('matches interests stored with a leading #', () => {
-    const affinity = new Map([['devops', 1]]);
-    expect(service.tagScore(['devops'], affinity)).toBe(1);
-  });
-
-  it('scores unknown tags at zero', () => {
-    expect(service.tagScore([], new Map())).toBe(0);
-    expect(service.tagScore(['nope'], new Map([['devops', 1]]))).toBe(0);
+  it('returns an empty map instead of throwing when Prisma rejects', async () => {
+    const { service } = withReads(true);
+    await expect(service.affinityFor('u1')).resolves.toEqual(new Map());
   });
 });
 
-describe('PersonalizationService.rank', () => {
-  const created = (day: number) => new Date(Date.UTC(2026, 0, day));
+describe('PersonalizationService.paginate', () => {
+  const ranked = Array.from({ length: 25 }, (_, index) => ({
+    item: { id: `i${index}`, tags: [], createdAt: new Date(2026, 0, 1) },
+    score: 1 - index / 100,
+  }));
 
-  it('orders by score, then newest, then id', () => {
-    const affinity = new Map([['web-dev', 1]]);
-    const items = [
-      { id: 'b', tags: ['web-dev'], createdAt: created(1) },
-      { id: 'a', tags: ['web-dev'], createdAt: created(1) },
-      { id: 'c', tags: ['unrelated'], createdAt: created(9) },
-    ];
+  it('slices page 2 of the same window and reports the window size', () => {
+    const { items, meta } = new PersonalizationService(
+      {} as PrismaService,
+    ).paginate(ranked, 2, 10);
 
-    const ranked = service.rank(items, affinity, () => 0);
-    expect(ranked.map((item) => item.id)).toEqual(['a', 'b', 'c']);
+    expect(items).toHaveLength(10);
+    expect(items[0].id).toBe('i10');
+    expect(meta).toMatchObject({
+      total: 25,
+      personalized: true,
+      candidateWindow: 25,
+      page: 2,
+    });
   });
 
-  it('breaks ties on engagement quality', () => {
-    const affinity = new Map([['web-dev', 1]]);
-    const items = [
-      { id: 'low', tags: ['web-dev'], createdAt: created(1) },
-      { id: 'high', tags: ['web-dev'], createdAt: created(1) },
-    ];
+  it('returns an empty page past the window with correct meta', () => {
+    const { items, meta } = new PersonalizationService(
+      {} as PrismaService,
+    ).paginate(ranked, 9, 10);
+    expect(items).toEqual([]);
+    expect(meta.total).toBe(25);
+  });
+});
 
-    const ranked = service.rank(items, affinity, (item) =>
-      item.id === 'high' ? 9 : 0,
-    );
-    expect(ranked[0].id).toBe('high');
-    expect(ranked[0].matchScore).toBeGreaterThan(ranked[1].matchScore);
+describe('PersonalizationService.fallbackMeta', () => {
+  it('keeps the exact total and marks the page not personalized', () => {
+    expect(
+      new PersonalizationService({} as PrismaService).fallbackMeta(1, 20, 137),
+    ).toMatchObject({
+      total: 137,
+      personalized: false,
+      candidateWindow: 0,
+    });
   });
 });

@@ -8,6 +8,7 @@ import { NotificationType, Prisma } from '@prisma/client';
 import { normalizeContentTags, normalizeTag } from '../common/tags';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PersonalizationService } from '../personalization/personalization.service';
+import { rankItems } from '../personalization/personalization.util';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateCommentDto,
@@ -70,7 +71,7 @@ export class DiscussionsService {
     const sort = query.sort ?? (viewer ? 'relevance' : 'recent');
 
     if (sort === 'relevance' && viewer) {
-      const affinity = await this.personalization.buildAffinity(viewer.id);
+      const affinity = await this.personalization.affinityFor(viewer.id);
       if (affinity.size) {
         const window = await this.prisma.discussion.findMany({
           where,
@@ -78,20 +79,18 @@ export class DiscussionsService {
           orderBy: { createdAt: 'desc' },
           take: this.personalization.candidateWindow(),
         });
-        const ranked = this.personalization.rank(
+        const ranked = rankItems(
           window,
           affinity,
-          (item) => item.score + item.commentCount,
+          (item) =>
+            Math.max(0, item.score) + 2 * Math.log(1 + item.commentCount),
         );
-        return this.project(
-          ranked.slice(skip, skip + limit),
-          {
-            ...this.meta(page, limit, ranked.length),
-            personalized: true,
-            candidateWindow: window.length,
-          },
-          viewer,
+        const { items, meta } = this.personalization.paginate(
+          ranked,
+          page,
+          limit,
         );
+        return this.project(items, meta, viewer);
       }
     }
 
@@ -115,7 +114,7 @@ export class DiscussionsService {
 
     return this.project(
       rows,
-      { ...this.meta(page, limit, total), personalized: false },
+      this.personalization.fallbackMeta(page, limit, total),
       viewer,
     );
   }
@@ -357,7 +356,11 @@ export class DiscussionsService {
     return where;
   }
 
-  private async project(rows: Card[], meta: object, viewer?: Viewer) {
+  private async project(
+    rows: (Card & { matchScore?: number })[],
+    meta: object,
+    viewer?: Viewer,
+  ) {
     const votes = viewer
       ? await this.prisma.discussionVote.findMany({
           where: {
@@ -380,10 +383,6 @@ export class DiscussionsService {
       })),
       meta,
     };
-  }
-
-  private meta(page: number, limit: number, total: number) {
-    return { page, limit, total, totalPages: Math.ceil(total / limit) };
   }
 
   private async requireVisible(id: string) {

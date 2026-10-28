@@ -1,26 +1,15 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  AFFINITY_READ_LIMIT,
+  AFFINITY_TAG_LIMIT,
+  RELEVANCE_CANDIDATE_WINDOW,
+  SIGNAL_WEIGHTS,
+} from './personalization.constants';
+import { buildAffinity } from './personalization.util';
+import { AffinityMap, ScorableItem, TaggedRow } from './personalization.types';
 
-const SIGNAL_LIMIT = 50;
-const HALF_LIFE_DAYS = 30;
-const DECAY_FLOOR = 0.25;
-const MAX_AFFINITY_TAGS = 50;
-const TAG_FALL_OFF = 0.25;
-const CANDIDATE_WINDOW = 300;
-
-// Lowercased, '#'-stripped, so '#web-dev' from interests matches 'web-dev' from tags.
-const bare = (tag: string) => tag.replace(/^#/, '');
-
-function decay(reference: Date, now: number): number {
-  const ageDays = (now - reference.getTime()) / 86_400_000;
-  return Math.max(DECAY_FLOOR, Math.pow(0.5, ageDays / HALF_LIFE_DAYS));
-}
-
-export interface Scorable {
-  id: string;
-  tags: string[];
-  createdAt: Date;
-}
+const take = AFFINITY_READ_LIMIT;
 
 @Injectable()
 export class PersonalizationService {
@@ -28,39 +17,25 @@ export class PersonalizationService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  // One bounded read per signal; any failure degrades to an empty map, not an error.
-  async buildAffinity(userId: string): Promise<Map<string, number>> {
-    const now = Date.now();
-    const take = SIGNAL_LIMIT;
-    const totals = new Map<string, number>();
-
-    const add = (tags: string[], weight: number) => {
-      for (const tag of tags) {
-        const slug = bare(tag);
-        if (slug) {
-          totals.set(slug, (totals.get(slug) ?? 0) + weight);
-        }
-      }
-    };
-
+  // Never throws: a broken affinity read must not turn a list endpoint into a 500.
+  async affinityFor(userId: string): Promise<AffinityMap> {
     try {
       const [
         user,
         discussions,
         resources,
-        upvotes,
-        downvotes,
+        votes,
         bookmarks,
         downloads,
         memberships,
         profile,
-      ] = await Promise.all([
+      ] = await this.prisma.$transaction([
         this.prisma.user.findUnique({
           where: { id: userId },
           select: { interest: true },
         }),
         this.prisma.discussion.findMany({
-          where: { authorId: userId },
+          where: { authorId: userId, isHidden: false },
           select: { tags: true, createdAt: true },
           orderBy: { createdAt: 'desc' },
           take,
@@ -72,14 +47,11 @@ export class PersonalizationService {
           take,
         }),
         this.prisma.discussionVote.findMany({
-          where: { userId, value: 1 },
-          select: { discussion: { select: { tags: true, createdAt: true } } },
-          orderBy: { createdAt: 'desc' },
-          take,
-        }),
-        this.prisma.discussionVote.findMany({
-          where: { userId, value: -1 },
-          select: { discussion: { select: { tags: true, createdAt: true } } },
+          where: { userId, value: { in: [1, -1] } },
+          select: {
+            value: true,
+            discussion: { select: { tags: true, createdAt: true } },
+          },
           orderBy: { createdAt: 'desc' },
           take,
         }),
@@ -103,79 +75,128 @@ export class PersonalizationService {
         }),
         this.prisma.mentoringProfile.findUnique({
           where: { userId },
-          select: { expertise: true },
+          select: { expertise: true, createdAt: true },
         }),
       ]);
 
-      // Explicit interests never decay.
-      add(user?.interest ?? [], 1);
+      const now = new Date();
+      const rowsOf = (
+        rows: { tags: string[]; createdAt: Date }[],
+      ): TaggedRow[] =>
+        rows.map((row) => ({ tags: row.tags, at: row.createdAt }));
 
-      for (const row of discussions) add(row.tags, decay(row.createdAt, now));
-      for (const row of resources) add(row.tags, decay(row.createdAt, now));
-      for (const row of upvotes)
-        add(row.discussion.tags, decay(row.discussion.createdAt, now));
-      // A downvote is a negative signal, matching the documented signed totals.
-      for (const row of downvotes)
-        add(row.discussion.tags, -decay(row.discussion.createdAt, now));
-      for (const row of bookmarks)
-        add(row.resource.tags, decay(row.resource.createdAt, now));
-      for (const row of downloads)
-        add(row.resource.tags, decay(row.resource.createdAt, now));
-      for (const row of memberships)
-        add(row.workspace.tags, decay(row.workspace.createdAt, now));
-      add(profile?.expertise ?? [], 1);
+      const upvoted: TaggedRow[] = [];
+      const downvoted: TaggedRow[] = [];
+      for (const vote of votes) {
+        const row = {
+          tags: vote.discussion.tags,
+          at: vote.discussion.createdAt,
+        };
+        (vote.value === 1 ? upvoted : downvoted).push(row);
+      }
+
+      const affinity = buildAffinity(
+        [
+          {
+            // One row, so the user's stated order decides the positional weight.
+            rows: user?.interest.length
+              ? [{ tags: user.interest, at: now }]
+              : [],
+            baseWeight: SIGNAL_WEIGHTS.interest,
+            decayed: false,
+          },
+          {
+            rows: rowsOf(discussions),
+            baseWeight: SIGNAL_WEIGHTS.authoredDiscussion,
+            decayed: true,
+          },
+          {
+            rows: rowsOf(resources),
+            baseWeight: SIGNAL_WEIGHTS.authoredResource,
+            decayed: true,
+          },
+          { rows: upvoted, baseWeight: SIGNAL_WEIGHTS.upvote, decayed: true },
+          {
+            rows: downvoted,
+            baseWeight: SIGNAL_WEIGHTS.downvote,
+            decayed: true,
+          },
+          {
+            rows: bookmarks.map((row) => ({
+              tags: row.resource.tags,
+              at: row.resource.createdAt,
+            })),
+            baseWeight: SIGNAL_WEIGHTS.bookmark,
+            decayed: true,
+          },
+          {
+            rows: downloads.map((row) => ({
+              tags: row.resource.tags,
+              at: row.resource.createdAt,
+            })),
+            baseWeight: SIGNAL_WEIGHTS.download,
+            decayed: true,
+          },
+          {
+            rows: memberships.map((row) => ({
+              tags: row.workspace.tags,
+              at: row.workspace.createdAt,
+            })),
+            baseWeight: SIGNAL_WEIGHTS.workspace,
+            decayed: true,
+          },
+          {
+            rows: profile
+              ? [{ tags: profile.expertise, at: profile.createdAt }]
+              : [],
+            baseWeight: SIGNAL_WEIGHTS.expertise,
+            decayed: true,
+          },
+        ],
+        now,
+      );
+
+      return new Map([...affinity.entries()].slice(0, AFFINITY_TAG_LIMIT));
     } catch (error) {
       this.logger.warn(
-        `Affinity build failed for ${userId}: ${(error as Error).message}`,
+        `Affinity read failed for ${userId}: ${(error as Error).message}`,
       );
       return new Map();
     }
-
-    const positive = [...totals.entries()].filter(([, weight]) => weight > 0);
-    if (!positive.length) {
-      return new Map();
-    }
-
-    const strongest = Math.max(...positive.map(([, weight]) => weight));
-    return new Map(
-      positive
-        .map(([tag, weight]) => [tag, weight / strongest] as [string, number])
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, MAX_AFFINITY_TAGS),
-    );
-  }
-
-  // tagScore: positional overlap with affinity, capped at 1.
-  tagScore(tags: string[], affinity: Map<string, number>): number {
-    let total = 0;
-    tags.forEach((tag, index) => {
-      total += (affinity.get(bare(tag)) ?? 0) / (1 + TAG_FALL_OFF * index);
-    });
-    return Math.min(1, total);
-  }
-
-  // score = 0.85 * tagScore + 0.15 * quality; ties on createdAt desc, then id asc.
-  rank<T extends Scorable>(
-    items: T[],
-    affinity: Map<string, number>,
-    engagement: (item: T) => number,
-  ): (T & { matchScore: number })[] {
-    return items
-      .map((item) => {
-        const quality = engagement(item) / (engagement(item) + 1);
-        const matchScore =
-          0.85 * this.tagScore(item.tags, affinity) + 0.15 * quality;
-        return { ...item, matchScore };
-      })
-      .sort(
-        (a, b) =>
-          b.matchScore - a.matchScore ||
-          b.createdAt.getTime() - a.createdAt.getTime() ||
-          a.id.localeCompare(b.id),
-      );
   }
 
   candidateWindow(): number {
-    return CANDIDATE_WINDOW;
+    return RELEVANCE_CANDIDATE_WINDOW;
+  }
+
+  // Only the sliced page is returned, so per-viewer enrichment stays at `limit` rows.
+  paginate<T extends ScorableItem>(
+    ranked: { item: T; score: number }[],
+    page: number,
+    limit: number,
+  ) {
+    const slice = ranked.slice((page - 1) * limit, page * limit);
+    return {
+      items: slice.map((entry) => ({ ...entry.item, matchScore: entry.score })),
+      meta: {
+        page,
+        limit,
+        total: ranked.length,
+        totalPages: Math.ceil(ranked.length / limit),
+        personalized: true,
+        candidateWindow: ranked.length,
+      },
+    };
+  }
+
+  fallbackMeta(page: number, limit: number, total: number) {
+    return {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+      personalized: false,
+      candidateWindow: 0,
+    };
   }
 }
