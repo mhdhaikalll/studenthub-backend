@@ -1,0 +1,128 @@
+import { HttpException } from '@nestjs/common';
+import { Role } from '@prisma/client';
+import {
+  InsufficientPointsError,
+  PointsService,
+} from '../points/points.service';
+import { PersonalizationService } from '../personalization/personalization.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { StorageDriver } from '../storage/storage.types';
+import { ResourcesService } from './resources.service';
+import { TextExtractionService } from './text-extraction.service';
+
+function build({ entitled = false, points = 5, stored = true } = {}) {
+  const downloads = entitled ? [{ resourceId: 'r1' }] : [];
+
+  const tx = {
+    resourceDownload: {
+      createMany: jest.fn().mockResolvedValue({ count: entitled ? 0 : 1 }),
+    },
+  };
+
+  const prisma = {
+    resource: {
+      findUnique: jest.fn().mockResolvedValue({
+        id: 'r1',
+        fileKey: 'resources/2026/x.pdf',
+        fileName: 'notes.pdf',
+        fileType: 'pdf',
+        uploaderId: 'owner',
+      }),
+    },
+    resourceDownload: {
+      findMany: jest.fn().mockResolvedValue(downloads),
+    },
+    resourceBookmark: {
+      findMany: jest.fn().mockResolvedValue([]),
+    },
+    $transaction: jest
+      .fn()
+      .mockImplementation((fn: (client: unknown) => unknown) => fn(tx)),
+  } as unknown as PrismaService;
+
+  const storage = {
+    get: jest.fn().mockResolvedValue(stored ? Buffer.from('bytes') : null),
+  } as unknown as StorageDriver;
+
+  const chargeDownload = jest
+    .fn()
+    .mockImplementation(() =>
+      points < 1
+        ? Promise.reject(new InsufficientPointsError(1, points))
+        : Promise.resolve(points - 1),
+    );
+  const pointsService = { chargeDownload } as unknown as PointsService;
+
+  const service = new ResourcesService(
+    prisma,
+    pointsService,
+    new PersonalizationService(prisma),
+    {} as TextExtractionService,
+    storage,
+  );
+
+  return { service, prisma, chargeDownload, tx };
+}
+
+describe('ResourcesService.download', () => {
+  it('does not charge the uploader', async () => {
+    const { service, chargeDownload } = build();
+    await service.download('r1', { id: 'owner', role: Role.STUDENT });
+    expect(chargeDownload).not.toHaveBeenCalled();
+  });
+
+  it('does not charge an admin', async () => {
+    const { service, chargeDownload } = build();
+    await service.download('r1', { id: 'admin', role: Role.ADMIN });
+    expect(chargeDownload).not.toHaveBeenCalled();
+  });
+
+  it('charges a first-time student download', async () => {
+    const { service, chargeDownload } = build();
+    const file = await service.download('r1', {
+      id: 'student',
+      role: Role.STUDENT,
+    });
+    expect(chargeDownload).toHaveBeenCalled();
+    expect(file.fileName).toBe('notes.pdf');
+  });
+
+  it('is free once the student is already entitled', async () => {
+    const { service, chargeDownload, tx } = build({ entitled: true });
+    await service.download('r1', { id: 'student', role: Role.STUDENT });
+    expect(tx.resourceDownload.createMany).toHaveBeenCalled();
+    expect(chargeDownload).not.toHaveBeenCalled();
+  });
+
+  it('returns 402 and no bytes when the balance is insufficient', async () => {
+    const { service } = build({ points: 0 });
+    await expect(
+      service.download('r1', { id: 'student', role: Role.STUDENT }),
+    ).rejects.toThrow(HttpException);
+  });
+
+  it('404s for a missing object before charging', async () => {
+    const { service, chargeDownload } = build({ stored: false });
+    await expect(
+      service.download('r1', { id: 'student', role: Role.STUDENT }),
+    ).rejects.toThrow('File missing from storage');
+    expect(chargeDownload).not.toHaveBeenCalled();
+  });
+});
+
+describe('ResourcesService access flags', () => {
+  it('hides access from anonymous viewers', async () => {
+    const { service } = build();
+    const resource = await service.detail('r1');
+    expect(resource).toMatchObject({ viewerHasAccess: false, downloadCost: 1 });
+  });
+
+  it('grants access to a viewer who already bought it', async () => {
+    const { service } = build({ entitled: true });
+    const resource = await service.detail('r1', {
+      id: 'student',
+      role: Role.STUDENT,
+    });
+    expect(resource.viewerHasAccess).toBe(true);
+  });
+});

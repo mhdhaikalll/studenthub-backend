@@ -12,6 +12,7 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { PersonalizationModule } from './personalization/personalization.module';
 import { PointsModule } from './points/points.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { ResourcesModule } from './resources/resources.module';
 import { UsersModule } from './users/users.module';
 
 @Module({
@@ -25,6 +26,7 @@ import { UsersModule } from './users/users.module';
     NotificationsModule,
     PersonalizationModule,
     DiscussionsModule,
+    ResourcesModule,
   ],
   controllers: [AppController],
   providers: [
