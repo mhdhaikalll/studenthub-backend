@@ -7,6 +7,9 @@ import { AppService } from './app.service';
 import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
+import { DiscussionsModule } from './discussions/discussions.module';
+import { NotificationsModule } from './notifications/notifications.module';
+import { PersonalizationModule } from './personalization/personalization.module';
 import { PointsModule } from './points/points.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { UsersModule } from './users/users.module';
@@ -19,6 +22,9 @@ import { UsersModule } from './users/users.module';
     PointsModule,
     AuthModule,
     UsersModule,
+    NotificationsModule,
+    PersonalizationModule,
+    DiscussionsModule,
   ],
   controllers: [AppController],
   providers: [
