@@ -2,6 +2,15 @@ import { Injectable, Logger } from '@nestjs/common';
 import AdmZip from 'adm-zip';
 import { PDFParse } from 'pdf-parse';
 
+// Extraction runs on the request path, so every input is bounded: a zip can
+// declare gigabytes of inflated output, and a PDF can contain an unbounded
+// text stream. Caps are far above any real assignment document.
+export const MAX_ARCHIVE_ENTRIES = 512;
+export const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+export const MAX_EXTRACTED_CHARS = 100_000;
+
+const DOCX_SLIDE = /^word\/document\.xml$|^ppt\/slides\/slide\d+\.xml$/;
+
 // shortcut: text extraction is best-effort; an unreadable file uploads without
 // levels 2-3 rather than failing. Add OCR when scanned PDFs matter.
 @Injectable()
@@ -11,7 +20,8 @@ export class TextExtractionService {
   async extract(buffer: Buffer, fileType: string): Promise<string | null> {
     try {
       const text = await this.read(buffer, fileType.toLowerCase());
-      return text?.trim() ? text : null;
+      const trimmed = text?.trim();
+      return trimmed ? trimmed.slice(0, MAX_EXTRACTED_CHARS) : null;
     } catch (error) {
       this.logger.warn(
         `Text extraction failed for ${fileType}: ${(error as Error).message}`,
@@ -34,19 +44,49 @@ export class TextExtractionService {
       }
     }
     if (fileType === 'docx' || fileType === 'pptx') {
-      // Both are zipped XML; strip tags rather than pull in an office parser.
-      const zip = new AdmZip(buffer);
-      return zip
-        .getEntries()
-        .filter((entry) =>
-          /^word\/document\.xml$|^ppt\/slides\/slide\d+\.xml$/.test(
-            entry.entryName,
-          ),
-        )
-        .map((entry) => entry.getData().toString('utf8'))
-        .join(' ')
-        .replace(/<[^>]+>/g, ' ');
+      return this.readOffice(buffer);
     }
     return null;
+  }
+
+  // Both DOCX and PPTX are zipped XML. The size gate reads only the declared
+  // header sizes, so a decompression bomb is rejected before any entry is
+  // inflated.
+  private async readOffice(buffer: Buffer): Promise<string | null> {
+    const zip = new AdmZip(buffer);
+    const entries = zip.getEntries();
+
+    if (entries.length > MAX_ARCHIVE_ENTRIES) {
+      throw new Error(
+        `Archive has ${entries.length} entries (max ${MAX_ARCHIVE_ENTRIES})`,
+      );
+    }
+
+    const matched = entries.filter((entry) => DOCX_SLIDE.test(entry.entryName));
+    const declaredBytes = matched.reduce(
+      (total, entry) => total + entry.header.size,
+      0,
+    );
+    if (declaredBytes > MAX_ARCHIVE_BYTES) {
+      throw new Error(
+        `Archive declares ${declaredBytes} bytes (max ${MAX_ARCHIVE_BYTES})`,
+      );
+    }
+
+    const parts: string[] = [];
+    let budget = MAX_ARCHIVE_BYTES;
+    for (const entry of matched) {
+      // Never inflate an entry that would blow the remaining budget.
+      if (entry.header.size > budget) {
+        throw new Error('Archive entry exceeds the extraction budget');
+      }
+      const data = entry.getData();
+      budget -= data.length;
+      parts.push(data.toString('utf8'));
+      // Yield so one large document cannot starve the event loop.
+      await new Promise(setImmediate);
+    }
+
+    return parts.join(' ').replace(/<[^>]+>/g, ' ');
   }
 }
