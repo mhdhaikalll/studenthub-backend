@@ -1,5 +1,5 @@
 import { Socket } from 'socket.io';
-import { extractToken } from './notifications.gateway';
+import { extractToken } from '../auth/socket-auth.service';
 
 const socket = (auth: unknown, authorization?: string) =>
   ({ handshake: { auth, headers: { authorization } } }) as unknown as Socket;

@@ -15,6 +15,7 @@ import { PointsModule } from './points/points.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ResourcesModule } from './resources/resources.module';
 import { UsersModule } from './users/users.module';
+import { WorkspacesModule } from './workspaces/workspaces.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { UsersModule } from './users/users.module';
     DiscussionsModule,
     ResourcesModule,
     MentoringModule,
+    WorkspacesModule,
   ],
   controllers: [AppController],
   providers: [
