@@ -15,15 +15,10 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { MentoringLevel } from '@prisma/client';
+import { toBool } from '../../common/transforms';
 
 const trim = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
-
-const toBool = ({ value }: { value: unknown }) => {
-  if (value === 'true' || value === true) return true;
-  if (value === 'false' || value === false) return false;
-  return value;
-};
 
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 

@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsIn,
@@ -11,6 +11,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Role } from '@prisma/client';
+import { toBool } from '../../common/transforms';
 
 export class ListUsersDto {
   @IsOptional()
@@ -23,7 +24,7 @@ export class ListUsersDto {
   role?: Role;
 
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isEmailVerified?: boolean;
 
@@ -49,7 +50,7 @@ export class UpdateUserDto {
 
   // No approval column exists in db.md, so approval is expressed as verified email.
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isEmailVerified?: boolean;
 }
@@ -61,7 +62,7 @@ export class ListDiscussionsDto {
   search?: string;
 
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isHidden?: boolean;
 
@@ -80,14 +81,14 @@ export class ListDiscussionsDto {
 }
 
 export class ModerateDto {
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isHidden!: boolean;
 }
 
 export class ListMentorsDto {
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isActive?: boolean;
 
@@ -110,7 +111,7 @@ export class ModerateMentorDto {
   @MinLength(1)
   userId!: string;
 
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isActive!: boolean;
 }
@@ -122,7 +123,7 @@ export class ListWorkspacesDto {
   search?: string;
 
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isLocked?: boolean;
 
@@ -145,7 +146,7 @@ export class ModerateWorkspaceDto {
   @MinLength(1)
   id!: string;
 
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   isLocked!: boolean;
 }

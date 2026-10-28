@@ -16,10 +16,11 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
 import { CurrentUser } from '../auth/auth.decorators';
 import type { AuthUser } from '../auth/auth.decorators';
+import { toBool } from '../common/transforms';
 import {
   ApiNotFoundError,
   ApiUnauthorizedError,
@@ -52,7 +53,7 @@ export class ListNotificationsDto {
   })
   // Query strings arrive as 'true' / 'false', so convert before validating.
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(toBool)
   @IsBoolean()
   unreadOnly?: boolean;
 }
