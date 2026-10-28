@@ -4,6 +4,16 @@ import { BadRequestException } from '@nestjs/common';
 
 export const MAX_FILE_SIZE = 20 * 1024 * 1024;
 
+// Multer enforces these while streaming the body, so an oversized upload is
+// rejected with 413 before it is buffered. validateUpload() stays as the
+// second line of defence for non-HTTP callers.
+export const UPLOAD_LIMITS = {
+  fileSize: MAX_FILE_SIZE,
+  files: 1,
+  fields: 20,
+  parts: 25,
+} as const;
+
 // Extension drives extraction; the declared MIME is checked for consistency.
 const ALLOWED: Record<string, string[]> = {
   pdf: ['application/pdf'],

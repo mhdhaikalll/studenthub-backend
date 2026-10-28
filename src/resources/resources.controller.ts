@@ -46,6 +46,7 @@ import {
   UploadResourceDto,
 } from './dto/resource.dto';
 import { ResourceDto, ResourceListDto } from './dto/resource-response.dto';
+import { UPLOAD_LIMITS } from './file-validation';
 import { ResourcesService } from './resources.service';
 
 const MULTIPART_UPLOAD_BODY = {
@@ -87,7 +88,7 @@ export class ResourcesController {
 
   @Post()
   @ApiBearerAuth('bearer')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: UPLOAD_LIMITS }))
   @ApiConsumes('multipart/form-data')
   @ApiBody(MULTIPART_UPLOAD_BODY)
   @ApiOperation({
