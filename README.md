@@ -1,98 +1,157 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# StudentHub API
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Backend for a student community platform: academic resource sharing, Q&A
+discussions, peer mentoring and collaboration workspaces, with a points economy
+that stops knowledge hoarding.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+Built with NestJS 11, Prisma 6 and PostgreSQL.
 
-## Description
+## Modules
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+| Module            | Responsibility                                                      |
+| ----------------- | ------------------------------------------------------------------- |
+| `auth`            | Register, login, email verification, password reset, JWT guards     |
+| `users`           | Own profile, public profiles, interest tags                         |
+| `discussions`     | Q&A threads, comments, voting, personalized feed                    |
+| `resources`       | Uploads, three-level duplicate detection, bookmarks, paid downloads |
+| `mentoring`       | Mentor discovery, requests, sessions, goals, reviews, badges        |
+| `workspaces`      | Group spaces, roles, real-time chat                                 |
+| `notifications`   | In-app notifications, Socket.IO delivery                            |
+| `personalization` | Shared tag-affinity scorer used by every ranked feed                |
+| `points`          | Balance and append-only ledger                                      |
+| `storage`         | Swappable object storage: local disk or Cloudflare R2               |
+| `admin`           | System health, user roles, content moderation                       |
 
-## Project setup
+## Requirements
 
-```bash
-$ npm install
-```
+- Node.js 22+
+- PostgreSQL 14+
+- npm
 
-## Compile and run the project
+## Setup
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+npm install
+cp .env.example .env      # then fill in the values
 ```
 
-## Run tests
+Generate the Prisma client and apply migrations:
 
 ```bash
-# unit tests
-$ npm run test
-
-# e2e tests
-$ npm run test:e2e
-
-# test coverage
-$ npm run test:cov
+npm run prisma:generate
+npm run prisma:migrate
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+## Run
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+npm run start:dev     # watch mode
+npm run start         # once
+npm run start:prod    # requires npm run build first
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+The API listens on `PORT` (default `3000`).
 
-## Resources
+## Configuration
 
-Check out a few resources that may come in handy when working with NestJS:
+All settings come from `.env`; see `.env.example` for the annotated list. The
+ones that matter:
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+| Variable          | Purpose                                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`    | PostgreSQL connection string                                                                  |
+| `JWT_SECRET`      | Token signing key; must be 16+ chars and is rejected in production if left at the placeholder |
+| `JWT_EXPIRES_IN`  | Access token lifetime, default `7d`                                                           |
+| `CORS_ORIGIN`     | Comma-separated allow-list shared by HTTP and both Socket.IO namespaces                       |
+| `APP_URL`         | Base URL used to build verification and reset links                                           |
+| `UPLOAD_DIR`      | Local storage root; never served statically                                                   |
+| `STORAGE_DRIVER`  | `local` (default) or `r2`                                                                     |
+| `R2_*`            | Endpoint, bucket and credentials, required when `STORAGE_DRIVER=r2`                           |
+| `SWAGGER_ENABLED` | Serve the OpenAPI docs; on outside production by default                                      |
 
-## Support
+Mail delivery uses a pluggable `MailTransport`. Development logs the message to
+the console; production refuses to start with the logging transport, so a real
+provider must be supplied.
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+## API documentation
 
-## Stay in touch
+Swagger UI is served with the app:
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+- UI: `http://localhost:3000/docs`
+- OpenAPI JSON: `http://localhost:3000/docs-json`
 
-## License
+The spec is generated from the controllers and DTOs, so it cannot drift from the
+code. Protected routes show a padlock and accept a token from `POST /auth/login`
+through the **Authorize** button.
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+## Real-time
+
+Two Socket.IO namespaces share one authentication service. Both validate the JWT,
+re-read the user row, and re-check the account every 5 minutes so a deleted or
+unverified account cannot hold a connection open.
+
+| Namespace        | Purpose                                                           |
+| ---------------- | ----------------------------------------------------------------- |
+| `/notifications` | Emits `notification:new` to the owning user                       |
+| `/workspace`     | Chat rooms; emits `workspace:message:new` and `workspace:revoked` |
+
+Send the token in the handshake (`auth.token`) or as a `Bearer` header. A
+long-lived socket can call `auth:refresh` with a new token instead of
+reconnecting. Both namespaces use the same `CORS_ORIGIN` allow-list as the HTTP
+API.
+
+## Points
+
+Every account starts with 3 points. Downloading a resource costs 1 point the
+first time; uploading earns 2. The uploader and admins download free, and the
+balance only changes through ledger rows, so `User.points` always equals the sum
+of that user's `PointTransaction` amounts.
+
+## Uploads and duplicate detection
+
+Uploads pass through three checks before anything is stored:
+
+1. **SHA-256** of the raw bytes for exact duplicates.
+2. **Canonical text hash** for the same document saved in a different format.
+3. **TF-IDF cosine similarity** (threshold 0.8) against extracted text.
+
+Accepted files are PDF, DOCX, PPTX, CSV and TXT, up to 20 MB. Files are never
+served from a public URL: downloads stream through an authenticated endpoint that
+enforces the point cost. Storage keys are server-generated and never returned.
+
+## Tests and quality
+
+```bash
+npm run test          # unit tests
+npm run test:e2e      # end-to-end
+npm run test:cov      # coverage
+npm run lint          # eslint --fix
+npm run format        # prettier
+```
+
+## Database
+
+The schema lives in `prisma/schema.prisma` (31 models) and the initial migration
+is in `prisma/migrations`. Two constraints the schema cannot express still need
+raw SQL: a partial unique index limiting each mentor/mentee pair to one open
+request, and GIN indexes for the tag arrays. Neither is in the migration yet.
+
+```bash
+npm run prisma:migrate     # create and apply a migration
+npm run prisma:generate    # regenerate the client after schema edits
+```
+
+## Commit convention
+
+Commit messages start with a keyword that names the kind of change:
+
+```
+add: <new module or feature>
+edit: <change to existing behaviour>
+fix: <bug fix>
+debug: <diagnostics or troubleshooting>
+```
+
+## Planned
+
+The planner module (`11-planner-module.md`) is intentionally out of scope.
