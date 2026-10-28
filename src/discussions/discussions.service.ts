@@ -262,6 +262,53 @@ export class DiscussionsService {
     });
   }
 
+  // Admin moderation: hidden content stays for history but leaves every public read.
+  async moderate(id: string, isHidden: boolean) {
+    const discussion = await this.prisma.discussion.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!discussion) {
+      throw new NotFoundException('Discussion not found');
+    }
+    return this.prisma.discussion.update({
+      where: { id },
+      data: { isHidden },
+      select: { id: true, isHidden: true },
+    });
+  }
+
+  // commentCount must keep matching GET /discussions/:id/comments, so it is recomputed.
+  async moderateComment(
+    discussionId: string,
+    commentId: string,
+    isHidden: boolean,
+  ) {
+    const comment = await this.prisma.discussionComment.findFirst({
+      where: { id: commentId, discussionId },
+      select: { id: true },
+    });
+    if (!comment) {
+      throw new NotFoundException('Comment not found');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.discussionComment.update({
+        where: { id: commentId },
+        data: { isHidden },
+        select: { id: true, isHidden: true },
+      });
+      const visible = await tx.discussionComment.count({
+        where: { discussionId, isHidden: false },
+      });
+      await tx.discussion.update({
+        where: { id: discussionId },
+        data: { commentCount: visible },
+      });
+      return updated;
+    });
+  }
+
   async vote(discussionId: string, userId: string, value: 1 | -1) {
     await this.requireVisible(discussionId);
 
