@@ -8,6 +8,7 @@ import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
 import { DiscussionsModule } from './discussions/discussions.module';
+import { MentoringModule } from './mentoring/mentoring.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PersonalizationModule } from './personalization/personalization.module';
 import { PointsModule } from './points/points.module';
@@ -27,6 +28,7 @@ import { UsersModule } from './users/users.module';
     PersonalizationModule,
     DiscussionsModule,
     ResourcesModule,
+    MentoringModule,
   ],
   controllers: [AppController],
   providers: [

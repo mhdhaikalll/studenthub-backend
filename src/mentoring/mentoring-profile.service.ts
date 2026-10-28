@@ -1,0 +1,710 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { MentoringLevel, Prisma } from '@prisma/client';
+import { normalizeContentTags, normalizeTag } from '../common/tags';
+import { PrismaService } from '../prisma/prisma.service';
+import { PersonalizationService } from '../personalization/personalization.service';
+import {
+  DEFAULT_AVAILABILITY_DAYS,
+  MAX_AVAILABILITY_DAYS,
+  MAX_MENTEES_LIMIT,
+} from './mentoring.constants';
+import {
+  addDays,
+  dateKeysBetween,
+  isValidDateKey,
+  minutesOf,
+  toUtc,
+  todayKey,
+  weekdayOf,
+} from './mentoring.time';
+import { scoreMentor } from './mentoring.util';
+import {
+  CreateProfileDto,
+  DiscoverMentorsDto,
+  UpdateProfileDto,
+} from './dto/profile.dto';
+
+const SLOT_SELECT = {
+  id: true,
+  weekday: true,
+  startTime: true,
+  endTime: true,
+} satisfies Prisma.MentoringSlotSelect;
+
+const PROFILE_INCLUDE = {
+  user: {
+    select: {
+      id: true,
+      fullName: true,
+      avatarUrl: true,
+      program: true,
+      yearOfStudy: true,
+    },
+  },
+} satisfies Prisma.MentoringProfileInclude;
+
+const CARD_SELECT = {
+  id: true,
+  userId: true,
+  expertise: true,
+  description: true,
+  availability: true,
+  level: true,
+  courseCodes: true,
+  maxMentees: true,
+  isActive: true,
+  ratingAvg: true,
+  ratingCount: true,
+  sessionsHeld: true,
+  completedMentorships: true,
+  responseCount: true,
+  responseHoursTotal: true,
+  createdAt: true,
+  user: {
+    select: {
+      id: true,
+      fullName: true,
+      avatarUrl: true,
+      program: true,
+      yearOfStudy: true,
+    },
+  },
+} satisfies Prisma.MentoringProfileSelect;
+
+type Card = Prisma.MentoringProfileGetPayload<{ select: typeof CARD_SELECT }>;
+
+@Injectable()
+export class MentoringProfileService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly personalization: PersonalizationService,
+  ) {}
+
+  async create(userId: string, dto: CreateProfileDto) {
+    const expertise = this.requireExpertise(dto.expertise);
+    const slots = this.validatedSlots(dto.slots);
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.mentoringProfile.create({
+          data: {
+            userId,
+            expertise,
+            description: dto.description,
+            availability: dto.availability,
+            level: dto.level,
+            courseCodes: this.upperCodes(dto.courseCodes),
+            maxMentees: dto.maxMentees ?? MAX_MENTEES_LIMIT,
+          },
+        });
+        if (slots.length) {
+          await tx.mentoringSlot.createMany({
+            data: slots.map((slot) => ({ ...slot, userId })),
+          });
+        }
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException('Mentoring profile already exists');
+      }
+      throw error;
+    }
+
+    return this.envelope(userId);
+  }
+
+  // Absence is a normal state, not a 404.
+  async mine(userId: string) {
+    return this.envelope(userId);
+  }
+
+  async update(userId: string, dto: UpdateProfileDto) {
+    const existing = await this.prisma.mentoringProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new NotFoundException('Mentoring profile not found');
+    }
+
+    if (dto.maxMentees !== undefined) {
+      const active = await this.prisma.mentoringWorkspace.count({
+        where: { mentorId: userId, status: 'ACTIVE' },
+      });
+      if (dto.maxMentees < active) {
+        throw new BadRequestException(
+          'Capacity cannot be lower than the mentees already assigned',
+        );
+      }
+    }
+
+    const slots =
+      dto.slots === undefined ? undefined : this.validatedSlots(dto.slots);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.mentoringProfile.update({
+        where: { userId },
+        data: {
+          ...(dto.expertise !== undefined
+            ? { expertise: this.requireExpertise(dto.expertise) }
+            : {}),
+          ...(dto.description !== undefined
+            ? { description: dto.description }
+            : {}),
+          ...(dto.availability !== undefined
+            ? { availability: dto.availability }
+            : {}),
+          ...(dto.level !== undefined ? { level: dto.level } : {}),
+          ...(dto.courseCodes !== undefined
+            ? { courseCodes: this.upperCodes(dto.courseCodes) }
+            : {}),
+          ...(dto.maxMentees !== undefined
+            ? { maxMentees: dto.maxMentees }
+            : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        },
+      });
+
+      if (slots !== undefined) {
+        await tx.mentoringSlot.deleteMany({ where: { userId } });
+        if (slots.length) {
+          await tx.mentoringSlot.createMany({
+            data: slots.map((slot) => ({ ...slot, userId })),
+          });
+        }
+      }
+    });
+
+    return this.envelope(userId);
+  }
+
+  async deactivate(userId: string) {
+    await this.prisma.mentoringProfile.updateMany({
+      where: { userId },
+      data: { isActive: false },
+    });
+    return this.envelope(userId);
+  }
+
+  async slots(userId: string) {
+    return this.prisma.mentoringSlot.findMany({
+      where: { userId },
+      select: SLOT_SELECT,
+      orderBy: [{ weekday: 'asc' }, { startTime: 'asc' }],
+    });
+  }
+
+  // Concrete bookable windows: weekly slots expanded, past and busy ones removed.
+  async availability(userId: string, from?: string, to?: string) {
+    const profile = await this.prisma.mentoringProfile.findFirst({
+      where: { userId, isActive: true },
+      select: { id: true },
+    });
+    if (!profile) {
+      throw new NotFoundException('Mentor not found');
+    }
+    const mentorSlots = await this.slots(userId);
+
+    const startKey = from ?? todayKey();
+    if (!isValidDateKey(startKey)) {
+      throw new BadRequestException('Invalid from date');
+    }
+
+    const lastKey = to ?? addDays(startKey, DEFAULT_AVAILABILITY_DAYS - 1);
+    if (!isValidDateKey(lastKey)) {
+      throw new BadRequestException('Invalid to date');
+    }
+    if (lastKey < startKey) {
+      throw new BadRequestException('to must not be before from');
+    }
+    const days = dateKeysBetween(startKey, lastKey);
+    if (days.length > MAX_AVAILABILITY_DAYS) {
+      throw new BadRequestException(
+        `Range cannot exceed ${MAX_AVAILABILITY_DAYS} days`,
+      );
+    }
+
+    const busy = await this.prisma.mentoringSession.findMany({
+      where: {
+        mentorId: userId,
+        status: { in: ['PROPOSED', 'SCHEDULED'] },
+        scheduledAt: {
+          gte: toUtc(startKey, '00:00'),
+          lte: toUtc(lastKey, '23:59'),
+        },
+      },
+      select: { scheduledAt: true, durationMinutes: true },
+    });
+
+    const now = Date.now();
+    const windows = days.flatMap((date) => {
+      const weekday = weekdayOf(toUtc(date, '12:00'));
+      return mentorSlots
+        .filter((slot) => slot.weekday === weekday)
+        .flatMap((slot) => {
+          const start = toUtc(date, slot.startTime);
+          const end = toUtc(date, slot.endTime);
+          if (end.getTime() <= now) {
+            return [];
+          }
+          const blocked = busy.some((session) => {
+            const busyEnd = new Date(
+              session.scheduledAt.getTime() + session.durationMinutes * 60_000,
+            );
+            return session.scheduledAt < end && busyEnd > start;
+          });
+          return blocked
+            ? []
+            : [
+                {
+                  date,
+                  weekday,
+                  startTime: slot.startTime,
+                  endTime: slot.endTime,
+                },
+              ];
+        });
+    });
+
+    return {
+      timezone: 'Asia/Kuala_Lumpur',
+      from: startKey,
+      to: lastKey,
+      slots: mentorSlots,
+      windows,
+    };
+  }
+
+  async discover(query: DiscoverMentorsDto, viewerId?: string) {
+    if (query.availableAfter && query.availableWeekday === undefined) {
+      throw new BadRequestException('availableAfter requires availableWeekday');
+    }
+
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const where = this.discoveryWhere(query, viewerId);
+    const sort = query.sort ?? (viewerId ? 'relevance' : 'recent');
+
+    if (sort === 'relevance' && viewerId) {
+      const affinity = await this.personalization.affinityFor(viewerId);
+      const contextTags = [...affinity.keys()].slice(0, 10);
+      if (query.expertise) contextTags.push(normalizeTag(query.expertise));
+
+      if (contextTags.length) {
+        const window = await this.prisma.mentoringProfile.findMany({
+          where,
+          select: CARD_SELECT,
+          orderBy: { createdAt: 'desc' },
+          take: this.personalization.candidateWindow(),
+        });
+        const freeSlots = await this.freeSlotsFor(
+          window.map((row) => row.userId),
+        );
+        const ranked = window
+          .map((row) => ({
+            row,
+            score: scoreMentor(
+              this.signals(row, freeSlots.get(row.userId) ?? 0),
+              {
+                tags: contextTags,
+                courseCode: query.course,
+                program: undefined,
+              },
+            ),
+          }))
+          .sort(
+            (a, b) =>
+              b.score - a.score ||
+              b.row.createdAt.getTime() - a.row.createdAt.getTime() ||
+              a.row.id.localeCompare(b.row.id),
+          );
+
+        const slice = ranked.slice((page - 1) * limit, page * limit);
+        return {
+          data: slice.map((entry) =>
+            this.card(entry.row, 'MENTOR', entry.score),
+          ),
+          meta: {
+            page,
+            limit,
+            total: ranked.length,
+            totalPages: Math.ceil(ranked.length / limit),
+            personalized: true,
+            candidateWindow: window.length,
+          },
+        };
+      }
+    }
+
+    const orderBy: Prisma.MentoringProfileOrderByWithRelationInput[] =
+      sort === 'rating'
+        ? [{ ratingAvg: 'desc' }, { ratingCount: 'desc' }, { id: 'asc' }]
+        : sort === 'experienced'
+          ? [
+              { sessionsHeld: 'desc' },
+              { completedMentorships: 'desc' },
+              { id: 'asc' },
+            ]
+          : [{ createdAt: 'desc' }, { id: 'asc' }];
+
+    const [total, rows] = await Promise.all([
+      this.prisma.mentoringProfile.count({ where }),
+      this.prisma.mentoringProfile.findMany({
+        where,
+        select: CARD_SELECT,
+        orderBy,
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+
+    return {
+      data: rows.map((row) => this.card(row, 'MENTOR')),
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+        personalized: false,
+        candidateWindow: 0,
+      },
+    };
+  }
+
+  async detail(userId: string, viewerId?: string) {
+    if (viewerId) {
+      const blocked = await this.isBlockedPair(viewerId, userId);
+      if (blocked) {
+        throw new NotFoundException('Mentor not found');
+      }
+    }
+
+    const profile = await this.prisma.mentoringProfile.findFirst({
+      where: { userId, isActive: true },
+      select: CARD_SELECT,
+    });
+    if (!profile) {
+      throw new NotFoundException('Mentor not found');
+    }
+
+    const recentReviews = await this.prisma.mentoringReview.findMany({
+      where: { targetId: userId, kind: 'COMPLETION' },
+      select: {
+        id: true,
+        rating: true,
+        comment: true,
+        createdAt: true,
+        author: { select: { id: true, fullName: true, avatarUrl: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 5,
+    });
+
+    return {
+      ...this.card(profile, 'MENTOR'),
+      responseHours: this.responseHours(profile),
+      slots: await this.slots(userId),
+      recentReviews,
+    };
+  }
+
+  async recommended(
+    viewerId: string,
+    limit = 10,
+    courseCode?: string,
+    topic?: string,
+  ) {
+    const explicit = await this.prisma.user.findUnique({
+      where: { id: viewerId },
+      select: { interest: true, program: true },
+    });
+
+    const [discussions, resources, openRequests, blocks] = await Promise.all([
+      this.prisma.discussion.findMany({
+        where: { authorId: viewerId, isHidden: false },
+        select: { tags: true },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+      this.prisma.resource.findMany({
+        where: { uploaderId: viewerId },
+        select: { tags: true },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+      this.prisma.mentoringRequest.findMany({
+        where: { menteeId: viewerId, status: { in: ['PENDING', 'ACCEPTED'] } },
+        select: { mentorId: true },
+      }),
+      this.prisma.mentoringBlock.findMany({
+        where: { OR: [{ userId: viewerId }, { blockedUserId: viewerId }] },
+        select: { userId: true, blockedUserId: true },
+      }),
+    ]);
+
+    const tags = [
+      ...(explicit?.interest ?? []).map(normalizeTag),
+      ...[...discussions, ...resources].flatMap((row) =>
+        row.tags.map(normalizeTag),
+      ),
+      ...(topic ? topic.split(/[\s,]+/).map(normalizeTag) : []),
+    ].filter(Boolean);
+
+    const excluded = new Set(openRequests.map((row) => row.mentorId));
+    for (const block of blocks) {
+      excluded.add(
+        block.userId === viewerId ? block.blockedUserId : block.userId,
+      );
+    }
+
+    const profiles = await this.prisma.mentoringProfile.findMany({
+      where: { isActive: true, userId: { notIn: [viewerId, ...excluded] } },
+      select: CARD_SELECT,
+      take: this.personalization.candidateWindow(),
+    });
+
+    const freeSlots = await this.freeSlotsFor(
+      profiles.map((row) => row.userId),
+    );
+    const context = {
+      tags: [...new Set(tags)].slice(0, 10),
+      courseCode,
+      program: explicit?.program,
+    };
+
+    return profiles
+      .map((row) => ({
+        row,
+        score: scoreMentor(
+          this.signals(row, freeSlots.get(row.userId) ?? 0),
+          context,
+        ),
+      }))
+      .sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id))
+      .slice(0, limit)
+      .map((entry) => this.card(entry.row, 'MENTOR', entry.score));
+  }
+
+  private async envelope(userId: string) {
+    const profile = await this.prisma.mentoringProfile.findUnique({
+      where: { userId },
+      include: PROFILE_INCLUDE,
+    });
+    if (!profile) {
+      return { profile: null };
+    }
+    return {
+      profile: {
+        ...profile,
+        responseHours: this.responseHours(profile),
+        slots: await this.slots(userId),
+      },
+    };
+  }
+
+  private responseHours(profile: {
+    responseCount: number;
+    responseHoursTotal: number;
+  }) {
+    return profile.responseCount
+      ? Math.round((profile.responseHoursTotal / profile.responseCount) * 10) /
+          10
+      : null;
+  }
+
+  private signals(row: Card, freeSlots: number) {
+    return {
+      expertise: row.expertise,
+      courseCodes: row.courseCodes,
+      program: row.user.program,
+      ratingAvg: row.ratingAvg,
+      ratingCount: row.ratingCount,
+      freeSlots,
+      responseHours: row.responseCount
+        ? row.responseHoursTotal / row.responseCount
+        : null,
+    };
+  }
+
+  private card(row: Card, role: 'MENTOR', matchScore?: number) {
+    return {
+      id: row.id,
+      userId: row.userId,
+      expertise: row.expertise,
+      description: row.description,
+      availability: row.availability,
+      level: row.level,
+      courseCodes: row.courseCodes,
+      maxMentees: row.maxMentees,
+      isActive: row.isActive,
+      ratingAvg: row.ratingAvg,
+      ratingCount: row.ratingCount,
+      sessionsHeld: row.sessionsHeld,
+      completedMentorships: row.completedMentorships,
+      responseHours: row.responseCount
+        ? Math.round((row.responseHoursTotal / row.responseCount) * 10) / 10
+        : null,
+      mentor: row.user,
+      role,
+      ...(matchScore === undefined ? {} : { matchScore }),
+    };
+  }
+
+  private async freeSlotsFor(mentorIds: string[]) {
+    const active = await this.prisma.mentoringWorkspace.groupBy({
+      by: ['mentorId'],
+      where: { mentorId: { in: mentorIds }, status: 'ACTIVE' },
+      _count: { _all: true },
+    });
+    const capacity = await this.prisma.mentoringProfile.findMany({
+      where: { userId: { in: mentorIds } },
+      select: { userId: true, maxMentees: true },
+    });
+    const limitByUser = new Map(
+      capacity.map((row) => [row.userId, row.maxMentees]),
+    );
+    const usedByUser = new Map(
+      active.map((row) => [row.mentorId, row._count._all]),
+    );
+
+    return new Map(
+      mentorIds.map((id) => [
+        id,
+        Math.max(0, (limitByUser.get(id) ?? 0) - (usedByUser.get(id) ?? 0)),
+      ]),
+    );
+  }
+
+  private discoveryWhere(
+    query: DiscoverMentorsDto,
+    viewerId?: string,
+  ): Prisma.MentoringProfileWhereInput {
+    const where: Prisma.MentoringProfileWhereInput = {};
+
+    if (query.activeOnly !== false) {
+      where.isActive = true;
+    }
+    if (query.level) {
+      where.level = query.level;
+    }
+    if (query.minRating) {
+      where.ratingAvg = { gte: query.minRating };
+    }
+    if (query.course) {
+      where.courseCodes = { has: query.course.toUpperCase() };
+    }
+
+    if (query.expertise) {
+      const slug = normalizeTag(query.expertise);
+      if (!slug) {
+        throw new BadRequestException('Invalid expertise tag');
+      }
+      where.expertise = { has: slug };
+    }
+
+    const userFilter: Prisma.UserWhereInput = {};
+    if (query.program) {
+      userFilter.program = { contains: query.program, mode: 'insensitive' };
+    }
+    if (query.year) {
+      userFilter.yearOfStudy = query.year;
+    }
+    // Slots belong to the user, so the availability filter goes through that relation.
+    if (query.availableWeekday !== undefined) {
+      userFilter.mentoringSlots = {
+        some: {
+          weekday: query.availableWeekday,
+          ...(query.availableBefore
+            ? { startTime: { lt: query.availableBefore } }
+            : {}),
+          ...(query.availableAfter
+            ? { endTime: { gt: query.availableAfter } }
+            : {}),
+        },
+      };
+    }
+    if (Object.keys(userFilter).length) {
+      where.user = userFilter;
+    }
+
+    if (query.search) {
+      const term = query.search;
+      where.OR = [
+        { description: { contains: term, mode: 'insensitive' } },
+        { availability: { contains: term, mode: 'insensitive' } },
+        { user: { fullName: { contains: term, mode: 'insensitive' } } },
+        { user: { bio: { contains: term, mode: 'insensitive' } } },
+      ];
+    }
+
+    const hidden: string[] = [];
+    if (viewerId) {
+      hidden.push(viewerId);
+    }
+    if (hidden.length) {
+      where.userId = { notIn: hidden };
+    }
+
+    return where;
+  }
+
+  private async isBlockedPair(a: string, b: string) {
+    const block = await this.prisma.mentoringBlock.findFirst({
+      where: {
+        OR: [
+          { userId: a, blockedUserId: b },
+          { userId: b, blockedUserId: a },
+        ],
+      },
+      select: { id: true },
+    });
+    return !!block;
+  }
+
+  private requireExpertise(tags: string[]) {
+    const normalized = normalizeContentTags(tags);
+    if (!normalized.length) {
+      throw new BadRequestException('At least one expertise tag is required');
+    }
+    return normalized;
+  }
+
+  private upperCodes(codes?: string[]) {
+    return [
+      ...new Set(
+        (codes ?? []).map((code) => code.trim().toUpperCase()).filter(Boolean),
+      ),
+    ];
+  }
+
+  private validatedSlots(
+    slots?: { weekday: number; startTime: string; endTime: string }[],
+  ) {
+    const list = slots ?? [];
+    const seen = new Set<string>();
+
+    return list.map((slot) => {
+      if (minutesOf(slot.endTime) <= minutesOf(slot.startTime)) {
+        throw new BadRequestException('Slot endTime must be after startTime');
+      }
+      const key = `${slot.weekday}-${slot.startTime}`;
+      if (seen.has(key)) {
+        throw new BadRequestException(
+          'Duplicate slot for the same weekday and start time',
+        );
+      }
+      seen.add(key);
+      return slot;
+    });
+  }
+}
+
+export type { MentoringLevel };
