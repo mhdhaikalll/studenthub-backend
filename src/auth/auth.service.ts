@@ -17,7 +17,7 @@ const BCRYPT_ROUNDS = 12;
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
 const RESET_TTL_MS = 15 * 60 * 1000;
 
-export type SafeUser = Omit<User, 'passwordHash' | 'points'>;
+export type SafeUser = Omit<User, 'passwordHash' | 'points' | 'tokenVersion'>;
 
 const SAFE_USER_SELECT = {
   id: true,
@@ -108,6 +108,7 @@ export class AuthService {
     const accessToken = await this.jwt.signAsync({
       sub: user.id,
       role: user.role,
+      ver: user.tokenVersion,
     });
     return { accessToken, user: this.toSafeUser(user) };
   }
@@ -170,15 +171,16 @@ export class AuthService {
       }),
       this.prisma.user.update({
         where: { id: record.userId },
-        data: { passwordHash },
+        data: { passwordHash, tokenVersion: { increment: 1 } },
       }),
     ]);
   }
 
   private toSafeUser(user: User): SafeUser {
-    const { passwordHash, points, ...safe } = user;
+    const { passwordHash, points, tokenVersion, ...safe } = user;
     void passwordHash;
     void points;
+    void tokenVersion;
     return safe;
   }
 }

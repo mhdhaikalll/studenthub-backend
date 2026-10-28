@@ -156,6 +156,10 @@ export class AdminService {
         ...(dto.isEmailVerified !== undefined
           ? { isEmailVerified: dto.isEmailVerified }
           : {}),
+        // A role or verification change must invalidate tokens already issued.
+        ...(dto.role !== undefined || dto.isEmailVerified === false
+          ? { tokenVersion: { increment: 1 } }
+          : {}),
       },
       select: USER_SELECT,
     });

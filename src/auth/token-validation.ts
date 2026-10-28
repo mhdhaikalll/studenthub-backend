@@ -1,0 +1,31 @@
+import { UnauthorizedException } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { AuthUser, JwtPayload } from './auth.decorators';
+
+// A token is only a claim about the past. Every request re-reads the account so
+// a demotion, deletion, verification revocation or password reset takes effect
+// immediately instead of waiting for the 7d expiry.
+export async function validateClaims(
+  prisma: PrismaService,
+  payload: JwtPayload,
+): Promise<AuthUser> {
+  const user = await prisma.user.findUnique({
+    where: { id: payload.sub },
+    select: {
+      id: true,
+      role: true,
+      isEmailVerified: true,
+      tokenVersion: true,
+    },
+  });
+
+  if (!user || !user.isEmailVerified) {
+    throw new UnauthorizedException();
+  }
+  // Legacy tokens carry no version and cannot prove they predate a revocation.
+  if (payload.ver === undefined || payload.ver !== user.tokenVersion) {
+    throw new UnauthorizedException();
+  }
+
+  return { id: user.id, role: user.role };
+}

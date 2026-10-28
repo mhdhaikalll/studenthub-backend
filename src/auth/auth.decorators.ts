@@ -9,6 +9,8 @@ import { Role } from '@prisma/client';
 export interface JwtPayload {
   sub: string;
   role: Role;
+  // Token version at issue time; compared against User.tokenVersion.
+  ver: number;
 }
 
 export interface AuthUser {
