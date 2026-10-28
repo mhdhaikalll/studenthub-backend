@@ -97,6 +97,13 @@ export class ForgotPasswordDto {
   email!: string;
 }
 
+export class ResendVerificationDto {
+  @ApiProperty({ example: 'ali@student.uitm.edu.my' })
+  @Transform(lower)
+  @IsEmail()
+  email!: string;
+}
+
 export class ResetPasswordDto {
   @ApiProperty({ example: '9f2c1c0d8a1b4e5f9a7c3d2e1f0a9b8c' })
   @IsString()

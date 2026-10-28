@@ -3,7 +3,11 @@ import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
-import { EmailService } from './email.service';
+import {
+  EmailService,
+  LocalLogTransport,
+  MAIL_TRANSPORT,
+} from './email.service';
 import { jwtOptions } from './jwt.config';
 import { JwtStrategy } from './strategies/jwt.strategy';
 
@@ -13,7 +17,12 @@ import { JwtStrategy } from './strategies/jwt.strategy';
     JwtModule.registerAsync({ useFactory: jwtOptions }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, EmailService, JwtStrategy],
+  providers: [
+    AuthService,
+    EmailService,
+    JwtStrategy,
+    { provide: MAIL_TRANSPORT, useClass: LocalLogTransport },
+  ],
   exports: [AuthService, JwtModule],
 })
 export class AuthModule {}

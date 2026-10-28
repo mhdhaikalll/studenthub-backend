@@ -53,15 +53,14 @@ export class AuthService {
       where: { OR: [{ email: dto.email }, { studentId: dto.studentId }] },
       select: { email: true },
     });
+    // One message for both cases: a distinct reply is an oracle for whether an
+    // address or matric number exists. The owner is told out of band instead.
     if (existing) {
-      throw new ConflictException(
-        existing.email === dto.email
-          ? 'Email already registered'
-          : 'Student ID already registered',
-      );
+      throw new ConflictException('Account already exists');
     }
 
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
+    const token = newToken();
     const user = await this.prisma.$transaction(async (tx) => {
       const created = await tx.user.create({
         data: {
@@ -80,14 +79,16 @@ export class AuthService {
       await tx.emailVerificationToken.create({
         data: {
           userId: created.id,
-          token: newToken(),
+          token,
           expiresAt: new Date(Date.now() + VERIFICATION_TTL_MS),
         },
       });
       return created;
     });
 
-    await this.email.sendVerification(user.email);
+    // Fire-and-forget: EmailService swallows provider errors, so a slow or
+    // broken mail server can neither time out nor roll back the account.
+    void this.email.sendVerification(user.email, token).catch(() => undefined);
     return user;
   }
 
@@ -145,14 +146,43 @@ export class AuthService {
     await this.prisma.passwordResetToken.deleteMany({
       where: { userId: user.id },
     });
+    const token = newToken();
     await this.prisma.passwordResetToken.create({
       data: {
         userId: user.id,
-        token: newToken(),
+        token,
         expiresAt: new Date(Date.now() + RESET_TTL_MS),
       },
     });
-    await this.email.sendPasswordReset(user.email);
+    void this.email.sendPasswordReset(user.email, token).catch(() => undefined);
+  }
+
+  // Without this, a token that expires after 24h (or a lost email) is a
+  // permanent lockout. Always reports success so the endpoint is not an oracle.
+  async resendVerification(email: string): Promise<void> {
+    const user = await this.prisma.user.findUnique({
+      where: { email },
+      select: { id: true, email: true, isEmailVerified: true },
+    });
+    if (!user || user.isEmailVerified) {
+      return;
+    }
+
+    const token = newToken();
+    await this.prisma.emailVerificationToken.upsert({
+      where: { userId: user.id },
+      create: {
+        userId: user.id,
+        token,
+        expiresAt: new Date(Date.now() + VERIFICATION_TTL_MS),
+      },
+      update: {
+        token,
+        expiresAt: new Date(Date.now() + VERIFICATION_TTL_MS),
+        consumedAt: null,
+      },
+    });
+    void this.email.sendVerification(user.email, token).catch(() => undefined);
   }
 
   async resetPassword(dto: ResetPasswordDto): Promise<void> {

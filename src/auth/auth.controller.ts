@@ -7,6 +7,7 @@ import {
   ForgotPasswordDto,
   LoginDto,
   RegisterDto,
+  ResendVerificationDto,
   ResetPasswordDto,
   VerifyEmailDto,
 } from './dto/auth.dto';
@@ -72,6 +73,25 @@ export class AuthController {
   @ApiValidationError()
   async verifyEmail(@Body() dto: VerifyEmailDto) {
     await this.auth.verifyEmail(dto.token);
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @HttpCode(204)
+  @Post('verification/resend')
+  @ApiOperation({
+    summary: 'Resend the email verification link',
+    description:
+      'Replaces any unconsumed token so an expired 24h link is not a permanent lockout. Always succeeds, whether or not the address exists.',
+  })
+  @ApiResponse({
+    status: 204,
+    description: 'Verification email sent if an unverified account exists.',
+  })
+  @ApiValidationError()
+  @ApiThrottledError()
+  async resendVerification(@Body() dto: ResendVerificationDto) {
+    await this.auth.resendVerification(dto.email);
   }
 
   @Public()
