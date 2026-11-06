@@ -1,7 +1,7 @@
 # Database Design - Student Community Web Application
 
-Derived directly from `prisma/schema.prisma` (31 models, 18 enums) and the migrations in
-`prisma/migrations/`. PostgreSQL with Prisma Migrate.
+Derived directly from `prisma/schema.prisma` (31 models, 19 enums) and the single migration in
+`prisma/migrations/20261029000000_init`. PostgreSQL with Prisma Migrate.
 
 Related documents: `03-system-design.md` (narrative design), `endpoints.md` (API surface),
 `diagrams.md` (use case and activity diagrams).
@@ -14,7 +14,7 @@ Related documents: `03-system-design.md` (narrative design), `endpoints.md` (API
 | Timestamps | `createdAt DateTime @default(now())`, `updatedAt DateTime @updatedAt` (only where the row is mutable) |
 | Soft state | `isActive` / `isHidden` / `isLocked` booleans instead of row deletion where history matters |
 | Cascades | Content owned by a user cascades (`onDelete: Cascade`); audit actors are `SetNull` so history survives |
-| Arrays | PostgreSQL native `String[]`; tag arrays are GIN-indexed |
+| Arrays | PostgreSQL native `String[]`. No GIN index exists in the committed migration; array filters (`has` / `hasSome`) are sequential scans today |
 | Cross-module links | `MentoringResourceLink.resourceId` and `Notification.referenceId` are plain columns without FK, so modules stay decoupled |
 | Enums | Prisma enums map to PostgreSQL enums. Adding values is safe; removing them is not, so retired values stay reserved |
 
@@ -22,21 +22,24 @@ Model inventory (31): `User`, `EmailVerificationToken`, `PasswordResetToken`, `D
 `DiscussionComment`, `DiscussionVote`, `Resource`, `ResourceDownload`, `PointTransaction`,
 `ResourceBookmark`, `MentoringProfile`, `MentoringSlot`, `MentoringRequest`,
 `MentoringWorkspace`, `MentoringGoal`, `MentoringSession`, `MentoringSessionEvent`,
-`MentoringReview`, `MentoringBadge`, `MentoringReport`, `MentoringBlock`,
+`MentoringReview`, `MentoringBadge`, `MentoringBlock`,
 `MentoringResourceLink`, `Workspace`, `WorkspaceMember`, `WorkspaceMessage`,
 `WorkspaceActivity`, `DirectConversation`, `DirectConversationMember`, `DirectMessage`,
-`PlannerTask`, `Notification`.
+`PlannerTask`, `Notification`, `Report`.
 
 ## 2. Full ERD
+
+Generated 1:1 from `prisma/schema.prisma`: one entity per model, every scalar and enum field
+in schema order, and one relationship line per `@relation`. Field key markers: `PK` = `@id`,
+`FK` = the field appears in a `@relation(fields: [...])`, `UK` = `@unique`. Optional fields
+carry `?`; array fields carry `[]`. Index definitions and `@@unique` constraints are not drawn
+here, they are listed in §7 and §9.
 
 ```mermaid
 erDiagram
     %% ---------------- Identity ----------------
     User ||--o| EmailVerificationToken : "verifies"
     User ||--o| PasswordResetToken : "resets"
-    User ||--o{ Notification : "receives"
-    User ||--o{ PlannerTask : "plans"
-    User ||--o{ PointTransaction : "earns"
 
     %% ---------------- Discussions ----------------
     User ||--o{ Discussion : "authors"
@@ -49,8 +52,10 @@ erDiagram
     User ||--o{ Resource : "uploads"
     User ||--o{ ResourceBookmark : "bookmarks"
     User ||--o{ ResourceDownload : "downloads"
+    User ||--o{ PointTransaction : "earns"
     Resource ||--o{ ResourceBookmark : "bookmarked_by"
     Resource ||--o{ ResourceDownload : "entitles"
+    Resource |o--o{ PointTransaction : "referenced_by"
 
     %% ---------------- Mentoring profile ----------------
     User ||--o| MentoringProfile : "mentor profile"
@@ -73,13 +78,13 @@ erDiagram
     User ||--o{ MentoringSession : "attends as mentor"
     User ||--o{ MentoringSession : "attends as mentee"
     MentoringSession ||--o{ MentoringSessionEvent : "audited_by"
-    MentoringSession ||--o{ MentoringReview : "rated_by"
-    User ||--o{ MentoringSessionEvent : "acts_in"
+    MentoringSession |o--o{ MentoringReview : "rated_by"
+    User |o--o{ MentoringSessionEvent : "acts_in"
+    User ||--o{ MentoringReview : "authors"
+    User ||--o{ MentoringReview : "is rated in"
 
     %% ---------------- Trust and safety ----------------
     User ||--o{ MentoringBadge : "earns"
-    User ||--o{ MentoringReport : "files"
-    User ||--o{ MentoringReport : "is reported in"
     User ||--o{ MentoringBlock : "blocks"
     User ||--o{ MentoringBlock : "is blocked by"
 
@@ -90,7 +95,7 @@ erDiagram
     Workspace ||--o{ WorkspaceMessage : "contains"
     User ||--o{ WorkspaceMessage : "sends"
     Workspace ||--o{ WorkspaceActivity : "logs"
-    User ||--o{ WorkspaceActivity : "triggers"
+    User |o--o{ WorkspaceActivity : "triggers"
 
     %% ---------------- Direct messaging ----------------
     DirectConversation ||--o{ DirectConversationMember : "has"
@@ -98,260 +103,366 @@ erDiagram
     DirectConversation ||--o{ DirectMessage : "contains"
     User ||--o{ DirectMessage : "sends"
 
-    %% ---------------- Key attributes ----------------
+    %% ---------------- Productivity ----------------
+    User ||--o{ PlannerTask : "plans"
+    User ||--o{ Notification : "receives"
+
+    %% ---------------- Attributes ----------------
     User {
-        string id PK
-        string email UK
-        string studentId UK
-        string passwordHash "nullable, OAuth ready"
-        string role "STUDENT or ADMIN"
-        boolean isEmailVerified
-        int points "denormalized balance"
-        string interest "array"
-    }
-
-    Discussion {
-        string id PK
-        string authorId FK
-        string title
-        string category
-        string courseCode "nullable"
-        boolean isHidden "admin moderation"
-        int score "denormalized vote sum"
-        int commentCount "denormalized visible count"
-    }
-
-    DiscussionVote {
-        string id PK
-        string discussionId FK
-        string userId FK
-        int value "plus or minus one"
-    }
-
-    DiscussionComment {
-        string id PK
-        string discussionId FK
-        string authorId FK
-        string content "2 to 5000 chars"
-        boolean isHidden "admin moderation"
-    }
-
-    Resource {
-        string id PK
-        string uploaderId FK
-        string fileKey "storage key"
-        string checksumSha256 "level 1 duplicate"
-        string canonicalHash "level 2 near duplicate"
-        string extractedText "level 3 TF-IDF corpus"
-    }
-
-    ResourceDownload {
-        string id PK
-        string userId FK
-        string resourceId FK
-        int pointsCharged "entitlement and receipt"
-    }
-
-    ResourceBookmark {
-        string id PK
-        string resourceId FK
-        string userId FK
-        datetime createdAt "saved-at ordering"
-    }
-
-    PointTransaction {
-        string id PK
-        string userId FK
-        string type "WELCOME UPLOAD_REWARD DOWNLOAD ADJUSTMENT"
-        int amount
-        int balanceAfter
-        string checksumSha256 "unique per user when set"
-    }
-
-    MentoringProfile {
-        string id PK
-        string userId FK "unique"
-        int maxMentees "default 3, hard cap 3"
-        float ratingAvg "denormalized"
-        int sessionsHeld "denormalized"
-        int completedMentorships "denormalized"
-        float responseHoursTotal "denormalized"
-    }
-
-    MentoringSlot {
-        string id PK
-        string userId FK
-        int weekday "0 Sunday to 6 Saturday"
-        string startTime "HH:mm"
-        string endTime "HH:mm"
-    }
-
-    MentoringRequest {
-        string id PK
-        string mentorId FK
-        string menteeId FK
-        string status "PENDING to EXPIRED"
-        string decisionReason "nullable"
-        string suggestedMentorId "nullable"
-        datetime expiresAt "createdAt plus 7 days"
-    }
-
-    MentoringWorkspace {
-        string id PK
-        string requestId FK "unique"
-        string mentorId FK
-        string menteeId FK
-        string status "ACTIVE COMPLETED"
-        string workspaceId "unique, chat delegation"
-    }
-
-    MentoringGoal {
-        string id PK
-        string workspaceId FK
-        int target
-        int progress
-        boolean isAchieved
-    }
-
-    MentoringSession {
-        string id PK
-        string workspaceId FK
-        string mentorId FK
-        string menteeId FK
-        datetime scheduledAt "UTC instant"
-        int durationMinutes
-        string status "PROPOSED to EXPIRED"
-        string proposedById "consent guard"
-        datetime pendingScheduledAt "reschedule snapshot"
-        datetime reminded24At "sweep idempotency"
-        datetime reminded1hAt "sweep idempotency"
-    }
-
-    MentoringSessionEvent {
-        string id PK
-        string sessionId FK
-        string actorId FK "nullable means system"
-        string type "PROPOSED to REMINDER_SENT"
-        datetime fromScheduledAt
-        datetime toScheduledAt
-    }
-
-    MentoringReview {
-        string id PK
-        string workspaceId FK
-        string sessionId FK "nullable"
-        string kind "SESSION or COMPLETION"
-        int rating "1 to 5"
-    }
-
-    MentoringBadge {
-        string id PK
-        string userId FK
-        string code "unique per user"
-        string audience "MENTOR or MENTEE"
-    }
-
-    MentoringReport {
-        string id PK
-        string reporterId FK
-        string targetUserId FK
-        string workspaceId "plain, no FK"
-        string status "PENDING to ACTIONED"
-        string reviewedById "plain, admin actor"
-    }
-
-    MentoringBlock {
-        string id PK
-        string userId FK
-        string blockedUserId FK
-    }
-
-    MentoringResourceLink {
-        string id PK
-        string workspaceId FK
-        string resourceId "plain, no FK"
-        string addedById "plain"
-    }
-
-    Workspace {
-        string id PK
-        string ownerId FK
-        string visibility "PUBLIC or PRIVATE"
-        boolean isLocked "freezes messaging"
-    }
-
-    WorkspaceMember {
-        string id PK
-        string workspaceId FK
-        string userId FK
-        string role "OWNER ADMIN MEMBER"
-    }
-
-    WorkspaceMessage {
-        string id PK
-        string workspaceId FK
-        string senderId FK
-        string content "at most 4000 chars"
-    }
-
-    WorkspaceActivity {
-        string id PK
-        string workspaceId FK
-        string actorId FK "nullable, SetNull"
-        string type "WORKSPACE_CREATED onward"
-        json metadata
-    }
-
-    DirectConversation {
-        string id PK
-    }
-
-    DirectConversationMember {
-        string id PK
-        string conversationId FK
-        string userId FK
-    }
-
-    DirectMessage {
-        string id PK
-        string conversationId FK
-        string senderId FK
-    }
-
-    PlannerTask {
-        string id PK
-        string userId FK
-        string priority "LOW MEDIUM HIGH"
-        string status "TODO IN_PROGRESS COMPLETED"
-        datetime dueDate "nullable"
-    }
-
-    Notification {
-        string id PK
-        string userId FK
-        string type "13 values"
-        string referenceId "plain, module agnostic"
-        boolean isRead
+        String id PK
+        String email UK
+        String? passwordHash
+        String fullName
+        String studentId UK
+        String program
+        Int yearOfStudy
+        String? bio
+        String? avatarUrl
+        String[] interest
+        Role role
+        Boolean isEmailVerified
+        Int tokenVersion
+        Int points
+        DateTime createdAt
+        DateTime updatedAt
     }
 
     EmailVerificationToken {
-        string id PK
-        string userId FK "unique"
-        string token "unique"
-        datetime expiresAt
-        datetime consumedAt "nullable"
+        String id PK
+        String token UK
+        String userId FK, UK
+        DateTime expiresAt
+        DateTime createdAt
+        DateTime? consumedAt
     }
 
     PasswordResetToken {
-        string id PK
-        string userId FK "unique"
-        string token "unique"
-        datetime expiresAt
-        datetime consumedAt "nullable"
+        String id PK
+        String token UK
+        String userId FK, UK
+        DateTime expiresAt
+        DateTime createdAt
+        DateTime? consumedAt
+    }
+
+    Discussion {
+        String id PK
+        String authorId FK
+        String title
+        String content
+        String category
+        String? courseCode
+        String[] tags
+        Boolean isHidden
+        Int score
+        Int commentCount
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    DiscussionComment {
+        String id PK
+        String discussionId FK
+        String authorId FK
+        String content
+        Boolean isHidden
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    DiscussionVote {
+        String id PK
+        String discussionId FK
+        String userId FK
+        Int value
+        DateTime createdAt
+    }
+
+    Resource {
+        String id PK
+        String uploaderId FK
+        String title
+        String? description
+        String fileUrl
+        String fileKey
+        String fileName
+        String fileType
+        Int fileSize
+        String checksumSha256
+        String? canonicalHash
+        String? extractedText
+        String? courseCode
+        String category
+        String[] tags
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    ResourceBookmark {
+        String id PK
+        String resourceId FK
+        String userId FK
+        DateTime createdAt
+    }
+
+    ResourceDownload {
+        String id PK
+        String userId FK
+        String resourceId FK
+        Int pointsCharged
+        DateTime createdAt
+    }
+
+    PointTransaction {
+        String id PK
+        String userId FK
+        PointTransactionType type
+        Int amount
+        Int balanceAfter
+        String? resourceId FK
+        String? checksumSha256
+        DateTime createdAt
+    }
+
+    MentoringProfile {
+        String id PK
+        String userId FK, UK
+        String[] expertise
+        String description
+        String availability
+        MentoringLevel level
+        String[] courseCodes
+        Int maxMentees
+        Boolean isActive
+        Float ratingAvg
+        Int ratingCount
+        Int sessionsHeld
+        Int completedMentorships
+        Int responseCount
+        Float responseHoursTotal
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    MentoringSlot {
+        String id PK
+        String userId FK
+        Int weekday
+        String startTime
+        String endTime
+        DateTime createdAt
+    }
+
+    MentoringRequest {
+        String id PK
+        String mentorId FK
+        String menteeId FK
+        String message
+        String? topic
+        String? courseCode
+        MentoringRequestStatus status
+        String? decisionReason
+        String? suggestedMentorId
+        DateTime? respondedAt
+        DateTime expiresAt
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    MentoringWorkspace {
+        String id PK
+        String requestId FK, UK
+        String mentorId FK
+        String menteeId FK
+        MentoringWorkspaceStatus status
+        String title
+        String? goalSummary
+        String? workspaceId UK
+        DateTime startedAt
+        DateTime? endedAt
+        String? endedById
+        String? endReason
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    MentoringGoal {
+        String id PK
+        String workspaceId FK
+        String title
+        String? description
+        Int target
+        Int progress
+        Boolean isAchieved
+        DateTime? completedAt
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    MentoringSession {
+        String id PK
+        String workspaceId FK
+        String mentorId FK
+        String menteeId FK
+        String title
+        String? topic
+        DateTime scheduledAt
+        Int durationMinutes
+        MentoringSessionMode mode
+        String? location
+        MentoringSessionStatus status
+        String? notes
+        DateTime? completedAt
+        String? proposedById
+        String? declineReason
+        DateTime? pendingScheduledAt
+        Int? pendingDurationMinutes
+        String? pendingProposedById
+        String? pendingReason
+        DateTime? reminded24At
+        DateTime? reminded1hAt
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    MentoringSessionEvent {
+        String id PK
+        String sessionId FK
+        String workspaceId
+        String? actorId FK
+        MentoringSessionEventType type
+        DateTime? fromScheduledAt
+        DateTime? toScheduledAt
+        String? reason
+        DateTime createdAt
+    }
+
+    MentoringReview {
+        String id PK
+        String workspaceId FK
+        String? sessionId FK
+        String authorId FK
+        String targetId FK
+        MentoringReviewKind kind
+        Int rating
+        String? comment
+        DateTime createdAt
+    }
+
+    MentoringBadge {
+        String id PK
+        String userId FK
+        String code
+        MentoringBadgeAudience audience
+        String label
+        String description
+        DateTime awardedAt
+    }
+
+    MentoringBlock {
+        String id PK
+        String userId FK
+        String blockedUserId FK
+        DateTime createdAt
+    }
+
+    MentoringResourceLink {
+        String id PK
+        String workspaceId FK
+        String resourceId
+        String addedById
+        DateTime createdAt
+    }
+
+    Workspace {
+        String id PK
+        String ownerId FK
+        String name
+        String description
+        String? courseCode
+        WorkspaceVisibility visibility
+        Boolean isLocked
+        String[] tags
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    WorkspaceMember {
+        String id PK
+        String workspaceId FK
+        String userId FK
+        WorkspaceRole role
+        DateTime joinedAt
+    }
+
+    WorkspaceMessage {
+        String id PK
+        String workspaceId FK
+        String senderId FK
+        String content
+        DateTime createdAt
+        DateTime? updatedAt
+    }
+
+    WorkspaceActivity {
+        String id PK
+        String workspaceId FK
+        String? actorId FK
+        WorkspaceActivityType type
+        Json metadata
+        DateTime createdAt
+    }
+
+    DirectConversation {
+        String id PK
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    DirectConversationMember {
+        String id PK
+        String conversationId FK
+        String userId FK
+        DateTime joinedAt
+    }
+
+    DirectMessage {
+        String id PK
+        String conversationId FK
+        String senderId FK
+        String content
+        DateTime createdAt
+        DateTime? updatedAt
+    }
+
+    PlannerTask {
+        String id PK
+        String userId FK
+        String title
+        String? description
+        DateTime? dueDate
+        TaskPriority priority
+        TaskStatus status
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    Notification {
+        String id PK
+        String userId FK
+        NotificationType type
+        String title
+        String message
+        String? referenceId
+        Boolean isRead
+        DateTime createdAt
     }
 ```
 
 ## 3. Domain close-ups
+
+Columns are not repeated here: section 2 is the complete attribute list. These diagrams show only
+the relationships inside each cluster.
 
 ### 3.1 Identity and tokens
 
@@ -359,23 +470,6 @@ erDiagram
 erDiagram
     User ||--o| EmailVerificationToken : "1 to 0..1"
     User ||--o| PasswordResetToken : "1 to 0..1"
-    User {
-        string id PK
-        string email UK
-        string studentId UK
-        string passwordHash "nullable"
-        boolean isEmailVerified "login gate"
-    }
-    EmailVerificationToken {
-        string token UK
-        datetime expiresAt "24 hours"
-        datetime consumedAt "single use"
-    }
-    PasswordResetToken {
-        string token UK
-        datetime expiresAt "15 minutes"
-        datetime consumedAt "single use"
-    }
 ```
 
 Each token table is unique on `userId`, so issuing a token deletes the previous one and
@@ -386,27 +480,15 @@ and the socket auth service reject an unverified user.
 
 ```mermaid
 erDiagram
-    MentoringProfile ||--o{ MentoringSlot : "declares"
-    MentoringRequest ||--|| MentoringWorkspace : "accepted into"
+    User ||--o| MentoringProfile : "has"
+    User ||--o{ MentoringSlot : "declares"
+    MentoringRequest ||--o| MentoringWorkspace : "accepted into"
     MentoringWorkspace ||--o{ MentoringGoal : "has"
     MentoringWorkspace ||--o{ MentoringSession : "has"
     MentoringSession ||--o{ MentoringSessionEvent : "logs"
-    MentoringSession ||--o{ MentoringReview : "receives"
+    MentoringSession |o--o{ MentoringReview : "receives"
     MentoringWorkspace ||--o{ MentoringReview : "receives"
     MentoringWorkspace ||--o{ MentoringResourceLink : "links"
-
-    MentoringRequest {
-        string status "PENDING ACCEPTED REJECTED CANCELLED COMPLETED EXPIRED"
-    }
-    MentoringWorkspace {
-        string status "ACTIVE or COMPLETED"
-        string workspaceId "chat delegation"
-    }
-    MentoringSession {
-        string status "PROPOSED SCHEDULED COMPLETED CANCELLED DECLINED EXPIRED"
-        string proposedById "who must not confirm"
-        string pendingProposedById "reschedule proposer"
-    }
 ```
 
 Two lifecycles stay separate:
@@ -429,14 +511,15 @@ erDiagram
     User ||--o{ PointTransaction : owns
     Resource ||--o{ ResourceBookmark : "bookmarked"
     Resource ||--o{ ResourceDownload : "downloaded"
+    Resource |o--o{ PointTransaction : "referenced by"
     ResourceDownload }o--|| User : "payer"
     ResourceDownload }o--|| Resource : "entitlement"
 ```
 
 `ResourceDownload` is both an entitlement (`UNIQUE(userId, resourceId)`, so a user pays
 once) and a receipt (`pointsCharged`). `PointTransaction` is the append-only ledger;
-`User.points` is the denormalized balance maintained by the raw-SQL upsert in
-`PointsService`.
+`User.points` is the denormalized balance kept in step by `PointsService`, which writes the
+ledger row and the balance inside the caller's transaction.
 
 ### 3.4 Workspaces and chat
 
@@ -488,7 +571,8 @@ Legend: PK primary key, FK foreign key, UK unique, IX indexed.
 | `interest` | String[] | default empty | feeds affinity ranking |
 | `role` | `Role` | default `STUDENT` | `STUDENT` or `ADMIN` |
 | `isEmailVerified` | Boolean | default false | login and socket gate |
-| `points` | Int | default 3 | balance mirror of the ledger |
+| `tokenVersion` | Int | default 0 | bumped on password reset, role change and unverified reset; compared on every request |
+| `points` | Int | default 3 | balance mirror of the ledger; `register()` writes 0 so the WELCOME row is the only source |
 | `createdAt` / `updatedAt` | DateTime | | |
 
 Indexes: `email` (IX and UK), `studentId` UK.
@@ -504,7 +588,7 @@ Indexes: `email` (IX and UK), `studentId` UK.
 
 | Table | Key columns | Constraints |
 |---|---|---|
-| `Discussion` | `authorId`, `title`, `content`, `category`, `courseCode?`, `tags[]`, `isHidden`, `score`, `commentCount` | IX `authorId`, `category`, `courseCode`, `score`; GIN `tags` |
+| `Discussion` | `authorId`, `title`, `content`, `category`, `courseCode?`, `tags[]`, `isHidden`, `score`, `commentCount` | IX `authorId`, `category`, `courseCode`, `score` |
 | `DiscussionComment` | `discussionId`, `authorId`, `content`, `isHidden` | IX both FKs, cascade |
 | `DiscussionVote` | `discussionId`, `userId`, `value` (plus or minus one) | UK(`discussionId`,`userId`) |
 
@@ -516,7 +600,7 @@ change.
 
 | Table | Key columns | Constraints |
 |---|---|---|
-| `Resource` | `uploaderId`, `title`, `fileUrl`, `fileKey`, `fileName`, `fileType`, `fileSize`, `checksumSha256`, `canonicalHash?`, `extractedText?`, `courseCode?`, `category`, `tags[]` | IX `uploaderId`, `category`, `courseCode`, `fileType`, `checksumSha256`; GIN `tags` |
+| `Resource` | `uploaderId`, `title`, `fileUrl`, `fileKey`, `fileName`, `fileType`, `fileSize`, `checksumSha256`, `canonicalHash?`, `extractedText?`, `courseCode?`, `category`, `tags[]` | IX `uploaderId`, `category`, `courseCode`, `fileType`, `checksumSha256` |
 | `ResourceBookmark` | `resourceId`, `userId` | UK(`resourceId`,`userId`) |
 | `ResourceDownload` | `userId`, `resourceId`, `pointsCharged` | UK(`userId`,`resourceId`), IX `resourceId` |
 | `PointTransaction` | `userId`, `type`, `amount`, `balanceAfter`, `resourceId?`, `checksumSha256?` | UK(`userId`,`checksumSha256`), IX (`userId`,`createdAt`) |
@@ -531,22 +615,24 @@ unaffected.
 
 | Table | Key columns | Constraints |
 |---|---|---|
-| `MentoringProfile` | `userId` UK, `expertise[]`, `description`, `availability`, `level`, `courseCodes[]`, `maxMentees`, `isActive`, `ratingAvg`, `ratingCount`, `sessionsHeld`, `completedMentorships`, `responseCount`, `responseHoursTotal` | GIN `expertise`, GIN `courseCodes`, IX `level` |
+| `MentoringProfile` | `userId` UK, `expertise[]`, `description`, `availability`, `level`, `courseCodes[]`, `maxMentees`, `isActive`, `ratingAvg`, `ratingCount`, `sessionsHeld`, `completedMentorships`, `responseCount`, `responseHoursTotal` | IX `level` |
 | `MentoringSlot` | `userId`, `weekday`, `startTime`, `endTime` | UK(`userId`,`weekday`,`startTime`), IX `userId` |
-| `MentoringRequest` | `mentorId`, `menteeId`, `message`, `topic?`, `courseCode?`, `status`, `decisionReason?`, `suggestedMentorId?`, `respondedAt?`, `expiresAt` | IX (`mentorId`,`status`), (`menteeId`,`status`), (`status`,`expiresAt`); partial UK(`mentorId`,`menteeId`) WHERE status IN (PENDING, ACCEPTED) |
+| `MentoringRequest` | `mentorId`, `menteeId`, `message`, `topic?`, `courseCode?`, `status`, `decisionReason?`, `suggestedMentorId?`, `respondedAt?`, `expiresAt` | IX (`mentorId`,`status`), (`menteeId`,`status`), (`status`,`expiresAt`) |
 | `MentoringWorkspace` | `requestId` UK, `mentorId`, `menteeId`, `status`, `title`, `goalSummary?`, `workspaceId` UK, `startedAt`, `endedAt?`, `endedById?`, `endReason?` | IX (`mentorId`,`status`), (`menteeId`,`status`) |
 | `MentoringGoal` | `workspaceId`, `title`, `description?`, `target`, `progress`, `isAchieved`, `completedAt?` | IX `workspaceId` |
 | `MentoringSession` | see 4.6 | |
 | `MentoringSessionEvent` | see 4.6 | |
 | `MentoringReview` | `workspaceId`, `sessionId?`, `authorId`, `targetId`, `kind`, `rating`, `comment?` | UK(`sessionId`,`authorId`), UK(`workspaceId`,`authorId`,`kind`), IX `targetId` |
 | `MentoringBadge` | `userId`, `code`, `audience`, `label`, `description`, `awardedAt` | UK(`userId`,`code`), IX `userId` |
-| `MentoringReport` | `reporterId`, `targetUserId`, `workspaceId?`, `sessionId?`, `reason`, `details`, `status`, `reviewedById?`, `reviewedAt?`, `adminNote?` | IX (`status`,`createdAt`), `targetUserId` |
 | `MentoringBlock` | `userId`, `blockedUserId` | UK(`userId`,`blockedUserId`), IX `blockedUserId` |
 | `MentoringResourceLink` | `workspaceId`, `resourceId`, `addedById` | UK(`workspaceId`,`resourceId`), IX `resourceId` |
 
-The partial unique index on `MentoringRequest` is the race-free guard against duplicate
-open requests; the service-level capacity and cooldown checks are advisory because two
-concurrent requests could both pass them.
+No index, partial or otherwise, backs the open-pair rule. `MentoringRequestService.create`
+checks the pair in application code and translates a `P2002` into a `409`, but nothing in the
+migration raises `P2002` for a duplicate open pair, so two concurrent creates can both
+succeed. The same non-atomic count-then-insert shape governs the mentor capacity and cooldown
+checks (`INT-03` in `code-review.md` covers the sibling race in workspace membership and
+mentor capacity).
 
 The two unique indexes on `MentoringReview` encode business rules directly: one rating per
 person per session, and one final review per person per program.
@@ -597,7 +683,7 @@ reschedule is pending, so declining needs no undo, it only clears the snapshot.
 
 | Table | Key columns | Constraints |
 |---|---|---|
-| `Workspace` | `ownerId`, `name`, `description`, `courseCode?`, `visibility`, `isLocked`, `tags[]` | IX `ownerId`, `visibility`; GIN `tags` |
+| `Workspace` | `ownerId`, `name`, `description`, `courseCode?`, `visibility`, `isLocked`, `tags[]` | IX `ownerId`, `visibility` |
 | `WorkspaceMember` | `workspaceId`, `userId`, `role`, `joinedAt` | UK(`workspaceId`,`userId`), IX `userId` |
 | `WorkspaceMessage` | `workspaceId`, `senderId`, `content`, `updatedAt?` | IX (`workspaceId`,`createdAt`) for cursor pagination, `senderId` |
 | `WorkspaceActivity` | `workspaceId`, `actorId?`, `type`, `metadata Json` | IX (`workspaceId`,`createdAt`), `actorId` |
@@ -620,6 +706,21 @@ would bloat the table for a log nobody filters by field.
 mentoring request, a report or a workspace depending on `type`. The client switches on
 `type` to know how to open it.
 
+### 4.9 Trust and safety
+
+| Table | Key columns | Constraints |
+|---|---|---|
+| `Report` | `reporterId`, `targetType`, `targetId`, `targetUserId`, `contextId?`, `reason`, `details`, `status`, `reviewedById?`, `reviewedAt?`, `adminNote?`, `actionTaken?` | IX (`status`,`createdAt`), (`targetType`,`targetId`), `targetUserId`, (`reporterId`,`targetType`,`targetId`); partial UK on pending rows |
+
+One table serves every reportable module. `targetId` has no FK because it points at a
+`Discussion`, `Resource`, `MentoringWorkspace` or `Workspace` depending on
+`targetType`; `targetUserId` is derived server-side so the admin can suspend the owner
+without a join per module. The partial unique index
+`Report_reporterId_targetType_targetId_pending_key` allows one open report per reporter and
+target while permitting a fresh report after an earlier one was resolved. `MentoringReport`
+was folded into this table by migration `20261106201016_reports_harden`; the legacy
+`/mentoring/reports` and `/admin/mentoring/reports` routes now read and write `Report`.
+
 ## 5. Enum reference
 
 | Enum | Values |
@@ -632,8 +733,6 @@ mentoring request, a report or a workspace depending on `type`. The client switc
 | `MentoringSessionStatus` | `PROPOSED`, `SCHEDULED`, `COMPLETED`, `CANCELLED`, `DECLINED`, `EXPIRED` |
 | `MentoringSessionEventType` | `PROPOSED`, `CONFIRMED`, `RESCHEDULE_PROPOSED`, `RESCHEDULE_CONFIRMED`, `RESCHEDULE_DECLINED`, `DECLINED`, `CANCELLED`, `COMPLETED`, `EXPIRED`, `REMINDER_SENT` |
 | `MentoringReviewKind` | `SESSION`, `COMPLETION` |
-| `MentoringReportReason` | `HARASSMENT`, `NO_SHOW`, `INAPPROPRIATE_CONTENT`, `ABUSE`, `SPAM`, `OTHER` |
-| `MentoringReportStatus` | `PENDING`, `REVIEWED`, `DISMISSED`, `ACTIONED` |
 | `MentoringBadgeAudience` | `MENTOR`, `MENTEE` |
 | `WorkspaceVisibility` | `PUBLIC`, `PRIVATE` |
 | `WorkspaceRole` | `OWNER`, `ADMIN`, `MEMBER` (ranked OWNER > ADMIN > MEMBER) |
@@ -641,7 +740,10 @@ mentoring request, a report or a workspace depending on `type`. The client switc
 | `TaskStatus` | `TODO`, `IN_PROGRESS`, `COMPLETED` |
 | `TaskPriority` | `LOW`, `MEDIUM`, `HIGH` |
 | `PointTransactionType` | `WELCOME`, `UPLOAD_REWARD`, `DOWNLOAD`, `ADJUSTMENT` |
-| `NotificationType` | `DISCUSSION_COMMENT`, `MENTORING_REQUEST`, `MENTORING_DECISION`, `MENTORING_SESSION`, `MENTORING_CLOSED`, `MENTORING_BADGE`, `MENTORING_SUGGESTION`, `MENTORING_REPORT`, `WORKSPACE_INVITATION`, `WORKSPACE_ACTIVITY`, `DIRECT_MESSAGE`, `PLANNER_REMINDER`, `SYSTEM` |
+| `NotificationType` | `DISCUSSION_COMMENT`, `MENTORING_REQUEST`, `MENTORING_DECISION`, `MENTORING_SESSION`, `MENTORING_CLOSED`, `MENTORING_BADGE`, `MENTORING_SUGGESTION`, `MENTORING_REPORT`, `REPORT`, `WORKSPACE_INVITATION`, `WORKSPACE_ACTIVITY`, `DIRECT_MESSAGE`, `PLANNER_REMINDER`, `SYSTEM` |
+| `ReportTargetType` | `DISCUSSION`, `MENTORING`, `RESOURCE`, `WORKSPACE` |
+| `ReportStatus` | `PENDING`, `REVIEWED`, `DISMISSED`, `ACTIONED` |
+| `ReportReason` | `HARASSMENT`, `NO_SHOW`, `INAPPROPRIATE_CONTENT`, `ABUSE`, `SPAM`, `PLAGIARISM`, `OTHER` |
 
 `MentoringWorkspaceStatus.ENDED` is kept for compatibility, but the codebase only writes
 `ACTIVE` then `COMPLETED`, and the list filter no longer accepts it. Dropping a PostgreSQL
@@ -660,9 +762,10 @@ PENDING --accept--> ACCEPTED --complete--> COMPLETED
    |--expire---> EXPIRED        (expiresAt, system only)
 ```
 
-`ACCEPTED` creates the `MentoringWorkspace` (1:1 via `requestId`) and its chat.
-`COMPLETED` also closes the workspace through `endFromRequest`, so the mentor's capacity is
-released.
+`ACCEPTED` creates the `MentoringWorkspace` (1:1 via `requestId`) and its chat. `COMPLETED`
+also closes the workspace inline, so the mentor's capacity is released  -  but it does **not**
+increment `completedMentorships`, unlike the program-level `end()` path (`INT-01` in
+`code-review.md`).
 
 ### 6.2 Mentoring program
 
@@ -670,8 +773,10 @@ released.
 ACTIVE --end (either side) or request completed--> COMPLETED
 ```
 
-Closure stamps `endedAt`, `endedById`, `endReason`, increments
-`MentoringProfile.completedMentorships` and unlocks `COMPLETION` reviews.
+`end()` stamps `endedAt`, `endedById`, `endReason`, marks the accepted request `COMPLETED`,
+increments `MentoringProfile.completedMentorships` and unlocks `COMPLETION` reviews. The
+request-level `COMPLETE` action skips the counter increment and the notification; that
+divergence is `INT-01`.
 
 ### 6.3 Mentoring session
 
@@ -700,7 +805,6 @@ Schema-only at present: no controller or service exists yet.
 | Rule | Where enforced |
 |---|---|
 | One mentor profile per user | `MentoringProfile.userId @unique` |
-| One open request per mentor and mentee pair | partial unique index in migration `20261024120000` |
 | One workspace per request | `MentoringWorkspace.requestId @unique` |
 | One chat workspace per program | `MentoringWorkspace.workspaceId @unique` |
 | One rating per person per session | `MentoringReview @@unique([sessionId, authorId])` |
@@ -714,30 +818,37 @@ Schema-only at present: no controller or service exists yet.
 | Chat history survives member removal | `WorkspaceMessage` has no membership FK |
 | Moderation history survives actor deletion | `WorkspaceActivity.actorId` and `MentoringSessionEvent.actorId` use `SetNull` |
 
+One-open-request-per-pair is enforced in the service, not the schema:
+`MentoringRequestService.create` checks the pair and translates a `P2002` into a `409`, but no
+partial unique index is present in the committed migration (`INT-03`/`TST-02` in
+`code-review.md`). Two concurrent creates can therefore both succeed.
+
 ## 8. Migration history
+
+`20261029000000_init` is the baseline. The reporting module was added on top of it.
 
 | Migration | Purpose |
 |---|---|
-| `20261006062419_init` | Base schema: users, auth tokens, discussions, resources, workspaces, chat, planner, notifications |
-| `20261022170000_resource_points` | `PointTransaction`, `ResourceDownload`, checksums, unique ledgers |
-| `20261022180000_discussion_counters` | Denormalized `score` and `commentCount` |
-| `20261023160000_tag_normalization` | Canonical tag slugs and GIN indexes on tag arrays |
-| `20261023161500_tag_normalization_mentoring` | GIN index on `MentoringProfile.expertise` |
-| `20261024120000_mentoring_overhaul` | Profile, slot, request, workspace, goal, session, review, badge, report, block, resource link; partial unique open-pair index |
-| `20261028150000_mentoring_session_lifecycle` | `PROPOSED`, `DECLINED`, `EXPIRED`, `MentoringSessionEvent`, `pending*` and reminder columns, backfill of existing scheduled sessions |
+| `20261029000000_init` | Full baseline schema: users, auth tokens, discussions, resources and points, mentoring (profile, slot, request, workspace, goal, session, event, review, badge, report, block, resource link), workspaces and chat, direct messaging, planner, notifications. B-tree indexes only; no GIN, no partial index |
+| `20261106194530_add_reports_module` | Adds `Report`, `ReportTargetType`/`ReportStatus`/`ReportReason`, `NotificationType.REPORT` and `User.suspendedUntil` |
+| `20261106201015_report_reason_no_show` | Adds `ReportReason.NO_SHOW` so mentoring reports keep their original reason |
+| `20261106201016_reports_harden` | Adds `Resource.isHidden`; copies every `MentoringReport` row into `Report` and drops the legacy table and enums |
+| `20261106201404_report_context_id` | Adds `Report.contextId` for a secondary reference such as a mentoring session |
+| `20261106201500_report_pending_unique` | Partial unique index so one reporter can hold only one open report per target |
 
-The lifecycle migration is safe inside Prisma's transaction: it adds enum values with
-`ALTER TYPE ... ADD VALUE` but never uses a newly added value in the same script, and the
-backfill only writes the pre-existing `SCHEDULED` value.
+`schema.prisma` is the source of truth. Any new index or column needs its own migration
+directory committed with it.
 
 ## 9. Indexing rationale
 
+Only the indexes actually declared in `schema.prisma` / `20261029000000_init` are listed.
+
 | Access pattern | Index used |
 |---|---|
-| Discussion feed sorted by score or recency | `Discussion.score`, `authorId`, `category` |
-| Filter by tag | GIN on `Discussion.tags`, `Resource.tags`, `Workspace.tags` |
-| Resource duplicate scan on upload | `Resource.checksumSha256`, then `canonicalHash` |
-| Mentor discovery by expertise or course | GIN on `MentoringProfile.expertise`, `courseCodes` |
+| Discussion feed sorted by score or recency | `Discussion.score`, `authorId`, `category`, `courseCode` |
+| Resource listing and duplicate scan | `Resource.uploaderId`, `category`, `courseCode`, `fileType`, `checksumSha256` |
+| Tag / expertise filter by array containment | **No index.** `tags @> ...` and `expertise @> ...` are sequential scans; `PRF-04` |
+| Mentor discovery by level | `MentoringProfile.level` only; `expertise` and `courseCodes` filters are unindexed |
 | Pending request queue | `MentoringRequest(status, expiresAt)` |
 | Mentor capacity count | `MentoringWorkspace(mentorId, status)` |
 | Upcoming sessions for one program | `MentoringSession(workspaceId, scheduledAt)` |
@@ -747,6 +858,10 @@ backfill only writes the pre-existing `SCHEDULED` value.
 | Chat history pagination | `WorkspaceMessage(workspaceId, createdAt)` |
 | Unread notification badge | `Notification(userId, isRead)` |
 
+`contains` search (`ILIKE '%q%'`) on titles, names and emails has no trigram index either
+(`PRF-04`), so every search endpoint is a sequential scan.
+
 Personalized `relevance` sorting deliberately does not use an index: it reads a bounded
 candidate window (300 rows) and scores in memory, which is why those responses declare
 `meta.total` as the window size and set `meta.personalized`.
+
