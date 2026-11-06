@@ -1,7 +1,14 @@
-import { Logger, OnApplicationShutdown } from '@nestjs/common';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import Redis from 'ioredis';
 import { redisUrl } from './redis.config';
+
+// INCR and PEXPIRE must be one step: two round-trips can leave a key with no TTL
+// if the process dies between them, which would throttle that user forever.
+const HIT = `
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return n
+`;
 
 @Injectable()
 export class RedisService implements OnApplicationShutdown {
@@ -22,6 +29,10 @@ export class RedisService implements OnApplicationShutdown {
       : null;
   }
 
+  get configured(): boolean {
+    return this.client !== null;
+  }
+
   async ping(): Promise<void> {
     await this.client?.ping();
   }
@@ -33,26 +44,9 @@ export class RedisService implements OnApplicationShutdown {
       return null;
     }
     try {
-      const count = await this.client.incr(key);
-      if (count === 1) {
-        await this.client.pexpire(key, windowMs);
-      }
-      return count;
+      return (await this.client.eval(HIT, 1, key, windowMs)) as number;
     } catch {
       return null;
-    }
-  }
-
-  // Returns true only if this process won the lock; the TTL bounds a crashed holder.
-  async acquireLock(key: string, ttlMs: number): Promise<boolean> {
-    if (!this.client) {
-      return true;
-    }
-    try {
-      return (await this.client.set(key, '1', 'PX', ttlMs, 'NX')) === 'OK';
-    } catch {
-      // Redis down: overlapping sweeps are idempotent, so refusing to run is worse.
-      return true;
     }
   }
 
