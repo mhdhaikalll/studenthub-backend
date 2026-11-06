@@ -21,6 +21,7 @@ Built with NestJS 11, Prisma 6 and PostgreSQL.
 | `points`          | Balance and append-only ledger                                      |
 | `storage`         | Swappable object storage: local disk or Cloudflare R2               |
 | `admin`           | System health, user roles, content moderation                       |
+| `reports`         | One report flow for discussions, resources, workspaces, mentoring   |
 
 ## Requirements
 

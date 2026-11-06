@@ -20,6 +20,7 @@ import { PrismaModule } from './prisma/prisma.module';
 import { redisUrl } from './redis/redis.config';
 import { RedisModule } from './redis/redis.module';
 import { RedisThrottlerStorage } from './redis/redis-throttler.storage';
+import { ReportsModule } from './reports/reports.module';
 import { ResourcesModule } from './resources/resources.module';
 import { UsersModule } from './users/users.module';
 import { WorkspacesModule } from './workspaces/workspaces.module';
@@ -53,6 +54,7 @@ import { WorkspacesModule } from './workspaces/workspaces.module';
     NotificationsModule,
     PersonalizationModule,
     DiscussionsModule,
+    ReportsModule,
     ResourcesModule,
     MentoringModule,
     WorkspacesModule,
