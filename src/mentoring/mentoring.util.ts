@@ -3,10 +3,32 @@ import {
   MentoringWorkspaceStatus,
 } from '@prisma/client';
 import {
+  tagAffinity,
   tagPositionWeight,
-  tagKey,
 } from '../personalization/personalization.util';
-import { MENTOR_WEIGHTS, RESPONSE_SPEED_HOURS } from './mentoring.constants';
+import type { AffinityMap } from '../personalization/personalization.types';
+import {
+  MAX_EXPERTISE_TAGS,
+  MENTOR_WEIGHTS,
+  RESPONSE_SPEED_HOURS,
+} from './mentoring.constants';
+
+// The largest raw score reachable, used to place matchScore on the same 0..1
+// scale the content feeds report, so a cross-module surface can order them.
+const MENTOR_SCORE_CEILING = (() => {
+  let positional = 0;
+  for (let index = 0; index < MAX_EXPERTISE_TAGS; index += 1) {
+    positional += tagPositionWeight(index);
+  }
+  return (
+    MENTOR_WEIGHTS.expertise * positional +
+    MENTOR_WEIGHTS.course +
+    MENTOR_WEIGHTS.program +
+    MENTOR_WEIGHTS.rating +
+    MENTOR_WEIGHTS.capacity +
+    MENTOR_WEIGHTS.response
+  );
+})();
 
 export interface MentorSignals {
   expertise: string[];
@@ -19,7 +41,8 @@ export interface MentorSignals {
 }
 
 export interface MentorContext {
-  tags: string[];
+  // The same affinity map the content feeds use, so a strong tag outranks a weak one.
+  affinity: AffinityMap;
   courseCode?: string | null;
   program?: string | null;
 }
@@ -30,13 +53,14 @@ export function scoreMentor(
   context: MentorContext,
   positionWeight: (index: number) => number = tagPositionWeight,
 ): number {
-  const wanted = new Set(context.tags.map(tagKey).filter(Boolean));
-
+  // Position weights the mentor's own ordering of their expertise; the affinity
+  // map weights how much this viewer cares about that tag. Both must be present.
   let expertise = 0;
   mentor.expertise.forEach((tag, index) => {
-    if (wanted.has(tagKey(tag))) {
-      expertise += MENTOR_WEIGHTS.expertise * positionWeight(index);
-    }
+    expertise +=
+      MENTOR_WEIGHTS.expertise *
+      tagAffinity(tag, context.affinity) *
+      positionWeight(index);
   });
 
   const courseMatch =
@@ -70,6 +94,15 @@ export function scoreMentor(
       (expertise + courseMatch + programMatch + rating + capacity + response) *
         1000,
     ) / 1000
+  );
+}
+
+// Raw scores are ordering-only; the API reports matchScore on the same 0..1
+// scale as the content feeds so the UI can compare across modules.
+export function mentorMatchScore(raw: number): number {
+  return (
+    Math.round(Math.max(0, Math.min(1, raw / MENTOR_SCORE_CEILING)) * 1000) /
+    1000
   );
 }
 

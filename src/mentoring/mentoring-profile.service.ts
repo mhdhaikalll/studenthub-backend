@@ -8,6 +8,10 @@ import { MentoringLevel, Prisma } from '@prisma/client';
 import { normalizeContentTags, normalizeTag } from '../common/tags';
 import { PrismaService } from '../prisma/prisma.service';
 import { PersonalizationService } from '../personalization/personalization.service';
+import { CANDIDATE_TAG_LIMIT } from '../personalization/personalization.constants';
+import type { AffinityMap } from '../personalization/personalization.types';
+import { affinityKeys } from '../personalization/personalized-feed';
+import { rankBy } from '../personalization/personalization.util';
 import {
   DEFAULT_AVAILABILITY_DAYS,
   MAX_AVAILABILITY_DAYS,
@@ -22,7 +26,7 @@ import {
   todayKey,
   weekdayOf,
 } from './mentoring.time';
-import { scoreMentor } from './mentoring.util';
+import { mentorMatchScore, scoreMentor } from './mentoring.util';
 import {
   CreateProfileDto,
   DiscoverMentorsDto,
@@ -290,57 +294,18 @@ export class MentoringProfileService {
 
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const where = this.discoveryWhere(query, viewerId);
+    const where = await this.discoveryWhere(query, viewerId);
     const sort = query.sort ?? (viewerId ? 'relevance' : 'recent');
 
     if (sort === 'relevance' && viewerId) {
       const affinity = await this.personalization.affinityFor(viewerId);
-      const contextTags = [...affinity.keys()].slice(0, 10);
-      if (query.expertise) contextTags.push(normalizeTag(query.expertise));
-
-      if (contextTags.length) {
-        const window = await this.prisma.mentoringProfile.findMany({
-          where,
-          select: CARD_SELECT,
-          orderBy: { createdAt: 'desc' },
-          take: this.personalization.candidateWindow(),
+      if (affinity.size) {
+        return this.rankedMentorPage(where, affinity, {
+          page,
+          limit,
+          courseCode: query.course,
+          program: query.program,
         });
-        const freeSlots = await this.freeSlotsFor(
-          window.map((row) => row.userId),
-        );
-        const ranked = window
-          .map((row) => ({
-            row,
-            score: scoreMentor(
-              this.signals(row, freeSlots.get(row.userId) ?? 0),
-              {
-                tags: contextTags,
-                courseCode: query.course,
-                program: undefined,
-              },
-            ),
-          }))
-          .sort(
-            (a, b) =>
-              b.score - a.score ||
-              b.row.createdAt.getTime() - a.row.createdAt.getTime() ||
-              a.row.id.localeCompare(b.row.id),
-          );
-
-        const slice = ranked.slice((page - 1) * limit, page * limit);
-        return {
-          data: slice.map((entry) =>
-            this.card(entry.row, 'MENTOR', entry.score),
-          ),
-          meta: {
-            page,
-            limit,
-            total: ranked.length,
-            totalPages: Math.ceil(ranked.length / limit),
-            personalized: true,
-            candidateWindow: window.length,
-          },
-        };
       }
     }
 
@@ -422,75 +387,133 @@ export class MentoringProfileService {
     courseCode?: string,
     topic?: string,
   ) {
-    const explicit = await this.prisma.user.findUnique({
-      where: { id: viewerId },
-      select: { interest: true, program: true },
-    });
-
-    const [discussions, resources, openRequests, blocks] = await Promise.all([
-      this.prisma.discussion.findMany({
-        where: { authorId: viewerId, isHidden: false },
-        select: { tags: true },
-        orderBy: { createdAt: 'desc' },
-        take: 20,
+    const [affinity, viewer, exclusions] = await Promise.all([
+      this.personalization.affinityFor(viewerId),
+      this.prisma.user.findUnique({
+        where: { id: viewerId },
+        select: { program: true },
       }),
-      this.prisma.resource.findMany({
-        where: { uploaderId: viewerId },
-        select: { tags: true },
-        orderBy: { createdAt: 'desc' },
-        take: 20,
-      }),
-      this.prisma.mentoringRequest.findMany({
-        where: { menteeId: viewerId, status: { in: ['PENDING', 'ACCEPTED'] } },
-        select: { mentorId: true },
-      }),
-      this.prisma.mentoringBlock.findMany({
-        where: { OR: [{ userId: viewerId }, { blockedUserId: viewerId }] },
-        select: { userId: true, blockedUserId: true },
-      }),
+      this.excludedMentorIds(viewerId),
     ]);
 
-    const tags = [
-      ...(explicit?.interest ?? []).map(normalizeTag),
-      ...[...discussions, ...resources].flatMap((row) =>
-        row.tags.map(normalizeTag),
-      ),
-      ...(topic ? topic.split(/[\s,]+/).map(normalizeTag) : []),
-    ].filter(Boolean);
+    // `topic` is free text from the caller, so it adds ad-hoc weight on top of
+    // the stored profile rather than replacing it.
+    const context = affinityWithTopic(affinity, topic);
+    const where: Prisma.MentoringProfileWhereInput = {
+      isActive: true,
+      userId: { notIn: [viewerId, ...exclusions] },
+    };
 
-    const excluded = new Set(openRequests.map((row) => row.mentorId));
-    for (const block of blocks) {
-      excluded.add(
-        block.userId === viewerId ? block.blockedUserId : block.userId,
-      );
-    }
-
-    const profiles = await this.prisma.mentoringProfile.findMany({
-      where: { isActive: true, userId: { notIn: [viewerId, ...excluded] } },
-      select: CARD_SELECT,
-      take: this.personalization.candidateWindow(),
-    });
+    // Same tag-aware window as the content feeds: interest-matched mentors are
+    // never crowded out by newer profiles that share no tag.
+    const tags = affinityKeys(context, CANDIDATE_TAG_LIMIT);
+    const { rows: profiles } =
+      await this.personalization.collectCandidates<Card>({
+        total: await this.prisma.mentoringProfile.count({ where }),
+        window: this.personalization.candidateWindow(),
+        matched: (take) =>
+          this.prisma.mentoringProfile.findMany({
+            where: { AND: [where, { expertise: { hasSome: tags } }] },
+            select: CARD_SELECT,
+            orderBy: { createdAt: 'desc' },
+            take,
+          }),
+        recent: (take, excludeIds) =>
+          this.prisma.mentoringProfile.findMany({
+            where: excludeIds.length
+              ? { AND: [where, { id: { notIn: excludeIds } }] }
+              : where,
+            select: CARD_SELECT,
+            orderBy: { createdAt: 'desc' },
+            take,
+          }),
+        idOf: (row) => row.id,
+      });
 
     const freeSlots = await this.freeSlotsFor(
       profiles.map((row) => row.userId),
     );
-    const context = {
-      tags: [...new Set(tags)].slice(0, 10),
-      courseCode,
-      program: explicit?.program,
-    };
 
-    return profiles
-      .map((row) => ({
-        row,
-        score: scoreMentor(
-          this.signals(row, freeSlots.get(row.userId) ?? 0),
-          context,
-        ),
-      }))
-      .sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id))
+    return rankBy(profiles, (row) =>
+      scoreMentor(this.signals(row, freeSlots.get(row.userId) ?? 0), {
+        affinity: context,
+        courseCode,
+        program: viewer?.program,
+      }),
+    )
       .slice(0, limit)
-      .map((entry) => this.card(entry.row, 'MENTOR', entry.score));
+      .map((entry) => this.card(entry.item, 'MENTOR', entry.score));
+  }
+
+  // Owner of the mentor-side discovery pagination: the window contains rows the
+  // viewer could interact with, ranked by the same scorer `/mentors/recommended`
+  // uses. `total` is the real filtered count, not the window size.
+  private async rankedMentorPage(
+    where: Prisma.MentoringProfileWhereInput,
+    affinity: AffinityMap,
+    options: {
+      page: number;
+      limit: number;
+      courseCode?: string | null;
+      program?: string | null;
+    },
+  ) {
+    const { page, limit, courseCode, program } = options;
+    const tags = affinityKeys(affinity, CANDIDATE_TAG_LIMIT);
+
+    const [total, rows] = await Promise.all([
+      this.prisma.mentoringProfile.count({ where }),
+      this.prisma.mentoringProfile.findMany({
+        where: { AND: [where, { expertise: { hasSome: tags } }] },
+        select: CARD_SELECT,
+        orderBy: { createdAt: 'desc' },
+        take: this.personalization.candidateWindow(),
+      }),
+    ]);
+
+    const freeSlots = await this.freeSlotsFor(rows.map((row) => row.userId));
+    const ranked = rankBy(rows, (row) =>
+      scoreMentor(this.signals(row, freeSlots.get(row.userId) ?? 0), {
+        affinity,
+        courseCode,
+        program,
+      }),
+    );
+
+    const slice = ranked.slice((page - 1) * limit, page * limit);
+
+    return {
+      data: slice.map((entry) => this.card(entry.item, 'MENTOR', entry.score)),
+      meta: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+        personalized: true,
+        candidateWindow: rows.length,
+        truncated: total > rows.length,
+      },
+    };
+  }
+
+  // Mentors the viewer already asked for, or blocked in either direction.
+  private async excludedMentorIds(userId: string): Promise<string[]> {
+    const [requests, blocks] = await Promise.all([
+      this.prisma.mentoringRequest.findMany({
+        where: { menteeId: userId, status: { in: ['PENDING', 'ACCEPTED'] } },
+        select: { mentorId: true },
+      }),
+      this.prisma.mentoringBlock.findMany({
+        where: { OR: [{ userId }, { blockedUserId: userId }] },
+        select: { userId: true, blockedUserId: true },
+      }),
+    ]);
+
+    const ids = new Set(requests.map((row) => row.mentorId));
+    for (const block of blocks) {
+      ids.add(block.userId === userId ? block.blockedUserId : block.userId);
+    }
+    return [...ids];
   }
 
   private async envelope(userId: string) {
@@ -534,7 +557,8 @@ export class MentoringProfileService {
     };
   }
 
-  private card(row: Card, role: 'MENTOR', matchScore?: number) {
+  // `rawScore` is the ordering value; the API exposes it on the shared 0..1 scale.
+  private card(row: Card, role: 'MENTOR', rawScore?: number) {
     return {
       id: row.id,
       userId: row.userId,
@@ -554,7 +578,9 @@ export class MentoringProfileService {
         : null,
       mentor: row.user,
       role,
-      ...(matchScore === undefined ? {} : { matchScore }),
+      ...(rawScore === undefined
+        ? {}
+        : { matchScore: mentorMatchScore(rawScore) }),
     };
   }
 
@@ -583,10 +609,10 @@ export class MentoringProfileService {
     );
   }
 
-  private discoveryWhere(
+  private async discoveryWhere(
     query: DiscoverMentorsDto,
     viewerId?: string,
-  ): Prisma.MentoringProfileWhereInput {
+  ): Promise<Prisma.MentoringProfileWhereInput> {
     const where: Prisma.MentoringProfileWhereInput = {};
 
     if (query.activeOnly !== false) {
@@ -645,12 +671,44 @@ export class MentoringProfileService {
       ];
     }
 
-    const hidden: string[] = [];
+    const hidden = new Set<string>();
     if (viewerId) {
-      hidden.push(viewerId);
+      hidden.add(viewerId);
+      for (const id of await this.excludedMentorIds(viewerId)) {
+        hidden.add(id);
+      }
     }
-    if (hidden.length) {
-      where.userId = { notIn: hidden };
+
+    if (query.hasCapacity) {
+      // Capacity is a count comparison Prisma cannot express in a filter, so it
+      // runs over the mentors that already match the other filters.
+      const candidates = await this.prisma.mentoringProfile.findMany({
+        where:
+          hidden.size > 0
+            ? { ...where, userId: { notIn: [...hidden] } }
+            : where,
+        select: { userId: true, maxMentees: true },
+      });
+      const active = await this.prisma.mentoringWorkspace.groupBy({
+        by: ['mentorId'],
+        where: {
+          mentorId: { in: candidates.map((row) => row.userId) },
+          status: 'ACTIVE',
+        },
+        _count: { _all: true },
+      });
+      const used = new Map(
+        active.map((row) => [row.mentorId, row._count._all]),
+      );
+      for (const row of candidates) {
+        if ((used.get(row.userId) ?? 0) >= row.maxMentees) {
+          hidden.add(row.userId);
+        }
+      }
+    }
+
+    if (hidden.size) {
+      where.userId = { notIn: [...hidden] };
     }
 
     return where;
@@ -708,3 +766,18 @@ export class MentoringProfileService {
 }
 
 export type { MentoringLevel };
+
+// A free-text topic adds ad-hoc tags at full weight without discarding the
+// viewer's stored affinity, so one search does not rewrite their profile.
+function affinityWithTopic(affinity: AffinityMap, topic?: string): AffinityMap {
+  if (!topic) {
+    return affinity;
+  }
+  const merged = new Map(affinity);
+  for (const tag of topic.split(/[\s,]+/).map(normalizeTag)) {
+    if (tag && !merged.has(tag)) {
+      merged.set(tag, 1);
+    }
+  }
+  return merged;
+}

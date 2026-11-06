@@ -2,10 +2,13 @@ import {
   badgeCodesFor,
   canRespond,
   canWithdraw,
+  mentorMatchScore,
   progressOf,
   scoreMentor,
 } from './mentoring.util';
 import { tagPositionWeight } from '../personalization/personalization.util';
+
+const affinity = (entries: [string, number][]) => new Map(entries);
 
 describe('scoreMentor', () => {
   const mentor = {
@@ -19,12 +22,37 @@ describe('scoreMentor', () => {
   };
 
   it('scores expertise positionally, weighting the primary tag most', () => {
-    const primary = scoreMentor(mentor, { tags: ['web-dev'] });
-    const secondary = scoreMentor(mentor, { tags: ['devops'] });
+    const primary = scoreMentor(mentor, {
+      affinity: affinity([['web-dev', 1]]),
+    });
+    const secondary = scoreMentor(mentor, {
+      affinity: affinity([['devops', 1]]),
+    });
     expect(primary).toBeGreaterThan(secondary);
   });
 
+  it('weights a strong affinity tag above a weak one', () => {
+    const strong = scoreMentor(mentor, {
+      affinity: affinity([['web-dev', 1]]),
+    });
+    const weak = scoreMentor(mentor, {
+      affinity: affinity([['web-dev', 0.1]]),
+    });
+    expect(strong).toBeGreaterThan(weak);
+  });
+
+  it('scores no expertise for a mentor with no matching tag', () => {
+    const matched = scoreMentor(mentor, {
+      affinity: affinity([['web-dev', 1]]),
+    });
+    const unmatched = scoreMentor(mentor, {
+      affinity: affinity([['gardening', 1]]),
+    });
+    expect(matched).toBeGreaterThan(unmatched);
+  });
+
   it('adds course, program, rating, capacity and response bonuses', () => {
+    const empty = affinity([]);
     const bare = scoreMentor(
       {
         ...mentor,
@@ -34,10 +62,10 @@ describe('scoreMentor', () => {
         freeSlots: 0,
         responseHours: null,
       },
-      { tags: [] },
+      { affinity: empty },
     );
     const full = scoreMentor(mentor, {
-      tags: [],
+      affinity: empty,
       courseCode: 'csc584',
       program: 'cs230',
     });
@@ -45,21 +73,37 @@ describe('scoreMentor', () => {
   });
 
   it('gives no response credit at 72h or slower', () => {
-    const slow = scoreMentor({ ...mentor, responseHours: 72 }, { tags: [] });
-    const slower = scoreMentor({ ...mentor, responseHours: 200 }, { tags: [] });
+    const empty = affinity([]);
+    const slow = scoreMentor(
+      { ...mentor, responseHours: 72 },
+      { affinity: empty },
+    );
+    const slower = scoreMentor(
+      { ...mentor, responseHours: 200 },
+      { affinity: empty },
+    );
     expect(slow).toBe(slower);
   });
 
   it('is deterministic', () => {
-    expect(scoreMentor(mentor, { tags: ['web-dev'] })).toBe(
-      scoreMentor(mentor, { tags: ['web-dev'] }),
-    );
+    const context = { affinity: affinity([['web-dev', 1]]) };
+    expect(scoreMentor(mentor, context)).toBe(scoreMentor(mentor, context));
   });
 
   it('matches course codes case-insensitively', () => {
-    expect(scoreMentor(mentor, { tags: [], courseCode: 'CSC584' })).toBe(
-      scoreMentor(mentor, { tags: [], courseCode: 'csc584' }),
+    const empty = affinity([]);
+    expect(scoreMentor(mentor, { affinity: empty, courseCode: 'CSC584' })).toBe(
+      scoreMentor(mentor, { affinity: empty, courseCode: 'csc584' }),
     );
+  });
+});
+
+describe('mentorMatchScore', () => {
+  it('reports a bounded 0..1 score', () => {
+    expect(mentorMatchScore(0)).toBe(0);
+    expect(mentorMatchScore(1)).toBeGreaterThan(0);
+    expect(mentorMatchScore(1)).toBeLessThan(1);
+    expect(mentorMatchScore(1000)).toBe(1);
   });
 });
 
