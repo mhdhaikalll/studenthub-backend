@@ -1,10 +1,17 @@
 import {
   BadRequestException,
+  Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
+import { MENTORING_QUEUE } from '../mentoring/mentoring-processor';
 import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
+import { StorageDisk } from '@nestjs/storage';
 import {
   ListDiscussionsDto,
   ListMentorsDto,
@@ -82,12 +89,34 @@ function meta(page: number, limit: number, total: number) {
 
 @Injectable()
 export class AdminService {
-  constructor(private readonly prisma: PrismaService) {}
+  private lastCpu = process.cpuUsage();
+  private lastCpuAt = performance.now();
 
-  health() {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly redis: RedisService,
+    @Inject(StorageDisk) private readonly storage: StorageDisk,
+    @Optional()
+    @InjectQueue(MENTORING_QUEUE)
+    private readonly queue?: Queue,
+  ) {}
+
+  async health() {
+    const [database, redis, storage] = await Promise.all([
+      this.check(() => this.prisma.$queryRaw`SELECT 1`),
+      this.check(async () => {
+        if (!this.redis.client) {
+          return;
+        }
+        await this.redis.ping();
+      }),
+      // A HEAD for a key that never exists: proves the disk answers without writing.
+      this.check(() => this.storage.exists('health/probe')),
+    ]);
     const memory = process.memoryUsage();
     return {
-      status: 'ok',
+      status: database === 'up' ? 'ok' : 'degraded',
+      checks: { database, redis, storage },
       uptimeSeconds: Math.round(process.uptime()),
       nodeVersion: process.version,
       memory: {
@@ -96,6 +125,67 @@ export class AdminService {
       },
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
+  }
+
+  // Detailed view: the process itself plus queue depth, which `checks` cannot show.
+  async metrics() {
+    return {
+      eventLoopLagMs: await this.eventLoopLagMs(),
+      cpuPercent: this.cpuPercent(),
+      queue: await this.queueCounts(),
+    };
+  }
+
+  // Null when BullMQ is not registered, which is the no-Redis single-process mode.
+  private async queueCounts(): Promise<Record<string, number> | null> {
+    if (!this.queue) {
+      return null;
+    }
+    try {
+      return await this.queue.getJobCounts(
+        'waiting',
+        'active',
+        'delayed',
+        'failed',
+        'completed',
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  // A single sample is cumulative, so the delta since the previous call is used.
+  private cpuPercent(): number {
+    const delta = process.cpuUsage(this.lastCpu);
+    const elapsedMs = performance.now() - this.lastCpuAt;
+    this.lastCpu = process.cpuUsage();
+    this.lastCpuAt = performance.now();
+    if (elapsedMs <= 0) {
+      return 0;
+    }
+    return (
+      Math.round(((delta.user + delta.system) / 1000 / elapsedMs) * 1000) / 10
+    );
+  }
+
+  // Anything above ~100ms means the event loop is saturated.
+  private eventLoopLagMs(): Promise<number> {
+    return new Promise((resolve) => {
+      const started = performance.now();
+      setImmediate(() =>
+        resolve(Math.round((performance.now() - started) * 10) / 10),
+      );
+    });
+  }
+
+  // Errors are reduced to a name: a driver message can carry the connection string.
+  private async check(probe: () => Promise<unknown>): Promise<string> {
+    try {
+      await probe();
+      return 'up';
+    } catch (error) {
+      return (error as { name?: string }).name ?? 'down';
+    }
   }
 
   async users(query: ListUsersDto) {

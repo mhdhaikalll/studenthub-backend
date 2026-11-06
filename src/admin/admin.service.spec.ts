@@ -1,6 +1,9 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { Queue } from 'bullmq';
 import { Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
+import { StorageDisk } from '@nestjs/storage';
 import { AdminService } from './admin.service';
 
 interface UpdateArgs {
@@ -13,7 +16,10 @@ function updatedData(update: jest.Mock): Record<string, unknown> {
   return calls[calls.length - 1][0].data;
 }
 
-function build({ admins = 2, targetRole = Role.ADMIN } = {}) {
+function build({
+  admins = 2,
+  targetRole = Role.ADMIN,
+}: { admins?: number; targetRole?: Role } = {}) {
   const update = jest.fn().mockResolvedValue({ id: 'target', role: 'STUDENT' });
   const findMany = jest.fn().mockResolvedValue([]);
 
@@ -26,9 +32,24 @@ function build({ admins = 2, targetRole = Role.ADMIN } = {}) {
       findMany,
       update,
     },
+    $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
   } as unknown as PrismaService;
 
-  return { service: new AdminService(prisma), update, findMany };
+  const redis = { client: null, ping: jest.fn() } as unknown as RedisService;
+  const storage = {
+    exists: jest.fn().mockResolvedValue(false),
+  } as unknown as StorageDisk;
+  const queue = {
+    getJobCounts: jest.fn().mockResolvedValue({ waiting: 0 }),
+  } as unknown as Queue;
+
+  return {
+    service: new AdminService(prisma, redis, storage, queue),
+    update,
+    findMany,
+    storage,
+    queue,
+  };
 }
 
 describe('AdminService.updateUser', () => {
@@ -85,13 +106,61 @@ describe('AdminService.updateUser', () => {
 });
 
 describe('AdminService.health', () => {
-  it('reports status and never leaks secrets', () => {
+  it('reports dependency state and never leaks secrets', async () => {
     const { service } = build();
-    const health = service.health();
+    const health = await service.health();
     expect(health.status).toBe('ok');
+    expect(health.checks).toEqual({
+      database: 'up',
+      redis: 'up',
+      storage: 'up',
+    });
     expect(JSON.stringify(health)).not.toMatch(
       /DATABASE_URL|JWT_SECRET|password/i,
     );
+  });
+
+  it('degrades when the database probe fails', async () => {
+    const { service } = build();
+    const prisma = (service as unknown as { prisma: PrismaService }).prisma;
+    (prisma.$queryRaw as jest.Mock).mockRejectedValue(
+      new Error('postgresql://user:secret@host/db'),
+    );
+
+    const health = await service.health();
+    expect(health.status).toBe('degraded');
+    expect(health.checks.database).toBe('Error');
+    expect(JSON.stringify(health)).not.toContain('secret');
+  });
+
+  it('reports storage separately without failing overall status', async () => {
+    const { service, storage } = build();
+    (storage.exists as jest.Mock).mockRejectedValue(new Error('EACCES'));
+
+    const health = await service.health();
+    expect(health.status).toBe('ok');
+    expect(health.checks.storage).toBe('Error');
+  });
+});
+
+describe('AdminService.metrics', () => {
+  it('reports queue depth and process signals', async () => {
+    const { service, queue } = build();
+    (queue.getJobCounts as jest.Mock).mockResolvedValue({
+      waiting: 2,
+      failed: 1,
+    });
+
+    const metrics = await service.metrics();
+    expect(metrics.queue).toEqual({ waiting: 2, failed: 1 });
+    expect(metrics.eventLoopLagMs).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(metrics.cpuPercent)).toBe(true);
+  });
+
+  it('returns null queue counts when BullMQ is not registered', async () => {
+    const { service } = build();
+    (service as unknown as { queue: undefined }).queue = undefined;
+    await expect(service.metrics()).resolves.toMatchObject({ queue: null });
   });
 });
 

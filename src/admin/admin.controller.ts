@@ -41,6 +41,11 @@ export class AdminController {
     return this.admin.health();
   }
 
+  @Get('system-metrics')
+  metrics() {
+    return this.admin.metrics();
+  }
+
   @Get('users')
   users(@Query() query: ListUsersDto) {
     return this.admin.users(query);
