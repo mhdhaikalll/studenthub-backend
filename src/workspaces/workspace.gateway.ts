@@ -12,6 +12,7 @@ import { Server, Socket } from 'socket.io';
 import { WsJwtGuard } from '../auth/guards/ws-jwt.guard';
 import { SocketAuthService, extractToken } from '../auth/socket-auth.service';
 import { corsOrigins } from '../common/cors';
+import { RedisService } from '../redis/redis.service';
 import { MESSAGE_RATE_LIMIT, MESSAGE_RATE_WINDOW_MS } from './workspace.policy';
 import { WorkspacesService } from './workspaces.service';
 
@@ -41,6 +42,7 @@ export class WorkspaceGateway
   constructor(
     private readonly auth: SocketAuthService,
     private readonly workspaces: WorkspacesService,
+    private readonly redis: RedisService,
   ) {
     // REST writes must reach socket clients, so the service emits through here.
     this.workspaces.setBroadcaster({
@@ -83,7 +85,10 @@ export class WorkspaceGateway
 
   handleDisconnect(socket: Socket): void {
     this.auth.forget(socket);
-    this.budgets.delete(socket.id);
+    const userId = this.auth.userIdOf(socket);
+    if (userId) {
+      this.budgets.delete(userId);
+    }
   }
 
   @UseGuards(WsJwtGuard)
@@ -96,7 +101,7 @@ export class WorkspaceGateway
     if (!userId) {
       return { ok: false, error: 'unauthenticated' };
     }
-    if (!this.withinBudget(socket.id)) {
+    if (!(await this.withinBudget(userId))) {
       return { ok: false, error: 'rate_limited' };
     }
 
@@ -138,12 +143,22 @@ export class WorkspaceGateway
     }
   }
 
-  private withinBudget(socketId: string): boolean {
+  // Keyed by user, not socket, so opening more tabs cannot widen the budget.
+  private async withinBudget(userId: string): Promise<boolean> {
+    const shared = await this.redis.hit(
+      `wsmsg:${userId}`,
+      MESSAGE_RATE_WINDOW_MS,
+    );
+    if (shared !== null) {
+      return shared <= MESSAGE_RATE_LIMIT;
+    }
+
+    // Redis is optional, so the single-instance budget stays as the fallback.
     const now = Date.now();
-    const budget = this.budgets.get(socketId);
+    const budget = this.budgets.get(userId);
 
     if (!budget || budget.resetAt <= now) {
-      this.budgets.set(socketId, {
+      this.budgets.set(userId, {
         count: 1,
         resetAt: now + MESSAGE_RATE_WINDOW_MS,
       });
