@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
   MentoringSessionEventType,
   MentoringSessionStatus,
@@ -6,19 +6,31 @@ import {
 } from '@prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { redisUrl } from '../redis/redis.config';
 import { REMINDER_1H_MS, REMINDER_24H_MS } from './mentoring.constants';
 import { endOf } from './mentoring.time';
 
-@Injectable()
-export class MentoringExpiryService {
-  private readonly logger = new Logger(MentoringExpiryService.name);
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
+@Injectable()
+export class MentoringExpiryService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
   ) {}
 
-  // Called hourly and on read; every claim is idempotent, so overlapping runs are safe.
+  // Without Redis there is no BullMQ, so nothing else would ever run the sweep.
+  onModuleInit(): void {
+    if (redisUrl()) {
+      return;
+    }
+    const timer = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS);
+    timer.unref?.();
+    void this.sweep();
+  }
+
+  // Scheduled by MentoringProcessor when Redis is present; every claim is
+  // idempotent, so an overlapping or retried run cannot double-send.
   async sweep() {
     const now = new Date();
     const [expiredProposals, reminders24, reminders1] = await Promise.all([

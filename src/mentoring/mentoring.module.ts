@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { BullModule } from '@nestjs/bullmq';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PersonalizationModule } from '../personalization/personalization.module';
+import { redisUrl } from '../redis/redis.config';
 import { WorkspacesModule } from '../workspaces/workspaces.module';
+import { MENTORING_QUEUE, MentoringProcessor } from './mentoring-processor';
 import { MentoringAdminController } from './mentoring-admin.controller';
 import { MentoringBadgeService } from './mentoring-badge.service';
 import { MentoringChatService } from './mentoring-chat.service';
@@ -15,8 +18,19 @@ import { MentoringSessionService } from './mentoring-session.service';
 import { MentoringSpaceController } from './mentoring-space.controller';
 import { MentoringSpaceService } from './mentoring-space.service';
 
+// BullMQ is registered only when Redis is configured; otherwise the expiry
+// service falls back to its own interval, so dev needs no Redis or queue token.
+const queue = redisUrl()
+  ? [BullModule.registerQueue({ name: MENTORING_QUEUE })]
+  : [];
+
 @Module({
-  imports: [NotificationsModule, PersonalizationModule, WorkspacesModule],
+  imports: [
+    NotificationsModule,
+    PersonalizationModule,
+    WorkspacesModule,
+    ...queue,
+  ],
   controllers: [
     MentoringProfileController,
     MentoringRequestController,
@@ -32,7 +46,11 @@ import { MentoringSpaceService } from './mentoring-space.service';
     MentoringBadgeService,
     MentoringChatService,
     MentoringExpiryService,
+    ...(redisUrl() ? [MentoringProcessor] : []),
   ],
-  exports: [MentoringExpiryService],
+  exports: [
+    MentoringExpiryService,
+    ...(redisUrl() ? [MentoringProcessor] : []),
+  ],
 })
 export class MentoringModule {}
