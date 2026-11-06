@@ -24,8 +24,14 @@ export class RankedPaginationMetaDto extends PaginationMetaDto {
 
   @ApiProperty({
     example: 300,
-    description:
-      'Number of rows scored in memory. On a personalized sort, `total` is this window size, not the table count.',
+    description: 'Number of rows scored in memory for this page.',
   })
   candidateWindow!: number;
+
+  @ApiProperty({
+    example: false,
+    description:
+      'True when more rows match the filters than the scorer saw, so the window is a ranked subset rather than a complete ordering. `total` is still the exact match count.',
+  })
+  truncated!: boolean;
 }

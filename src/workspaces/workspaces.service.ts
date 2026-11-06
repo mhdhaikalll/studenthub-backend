@@ -15,7 +15,11 @@ import {
 import { normalizeContentTags, normalizeTag } from '../common/tags';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PersonalizationService } from '../personalization/personalization.service';
-import { rankItems } from '../personalization/personalization.util';
+import { CANDIDATE_TAG_LIMIT } from '../personalization/personalization.constants';
+import {
+  affinityKeys,
+  personalizedFeed,
+} from '../personalization/personalized-feed';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AddMemberDto,
@@ -54,6 +58,10 @@ const CARD_SELECT = {
   _count: { select: { members: true, messages: true } },
 } satisfies Prisma.WorkspaceSelect;
 
+type Card = Prisma.WorkspaceGetPayload<{ select: typeof CARD_SELECT }>;
+
+type ScoredCard = Card & { matchScore?: number };
+
 const MEMBER_SELECT = {
   id: true,
   userId: true,
@@ -63,8 +71,6 @@ const MEMBER_SELECT = {
     select: { id: true, fullName: true, avatarUrl: true, studentId: true },
   },
 } satisfies Prisma.WorkspaceMemberSelect;
-
-type Card = Prisma.WorkspaceGetPayload<{ select: typeof CARD_SELECT }>;
 
 export interface WorkspaceBroadcaster {
   message(workspaceId: string, message: unknown): void;
@@ -149,23 +155,34 @@ export class WorkspacesService {
     if (sort === 'relevance') {
       const affinity = await this.personalization.affinityFor(userId);
       if (affinity.size) {
+        const tags = affinityKeys(affinity, CANDIDATE_TAG_LIMIT);
         // Same where, so a private workspace of another user never enters the window.
-        const window = await this.prisma.workspace.findMany({
-          where,
-          select: CARD_SELECT,
-          orderBy: { createdAt: 'desc' },
-          take: this.personalization.candidateWindow(),
-        });
-        const ranked = rankItems(
-          window,
+        const { items, meta } = await personalizedFeed({
+          personalization: this.personalization,
           affinity,
-          (item) => item._count.messages,
-        );
-        const { items, meta } = this.personalization.paginate(
-          ranked,
           page,
           limit,
-        );
+          sources: {
+            total: () => this.prisma.workspace.count({ where }),
+            matched: (take) =>
+              this.prisma.workspace.findMany({
+                where: { AND: [where, { tags: { hasSome: tags } }] },
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            recent: (take, excludeIds) =>
+              this.prisma.workspace.findMany({
+                where: excludeIds.length
+                  ? { AND: [where, { id: { notIn: excludeIds } }] }
+                  : where,
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            engagement: (item) => item._count.messages,
+          },
+        });
         return { data: await this.project(items, userId), meta };
       }
     }
@@ -305,6 +322,9 @@ export class WorkspacesService {
         });
         await this.log(tx, id, userId, 'MEMBER_JOINED', { userId });
       });
+
+      // A new membership is an affinity signal.
+      await this.personalization.invalidate(userId);
     }
 
     return this.detail(id, userId);
@@ -689,9 +709,14 @@ export class WorkspacesService {
   }
 
   private async project(
-    rows: (Card & { matchScore?: number })[],
+    rows: ScoredCard[],
     userId: string,
-  ) {
+  ): Promise<
+    (ScoredCard & {
+      viewerRole: WorkspaceRole | null;
+      viewerIsMember: boolean;
+    })[]
+  > {
     if (!rows.length) {
       return [];
     }

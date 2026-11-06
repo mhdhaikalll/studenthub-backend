@@ -17,7 +17,11 @@ import {
 } from '../points/points.service';
 import { DOWNLOAD_COST } from '../points/points.constants';
 import { PersonalizationService } from '../personalization/personalization.service';
-import { rankItems } from '../personalization/personalization.util';
+import { CANDIDATE_TAG_LIMIT } from '../personalization/personalization.constants';
+import {
+  affinityKeys,
+  personalizedFeed,
+} from '../personalization/personalized-feed';
 import { PrismaService } from '../prisma/prisma.service';
 import { TextExtractionService } from './text-extraction.service';
 import { CANDIDATE_SELECT, findDuplicate } from './duplicate-check';
@@ -47,6 +51,14 @@ const CARD_SELECT = {
 } satisfies Prisma.ResourceSelect;
 
 type Card = Prisma.ResourceGetPayload<{ select: typeof CARD_SELECT }>;
+
+type ScoredCard = Card & { matchScore?: number };
+
+type EnrichedCard = ScoredCard & {
+  downloadCost: number;
+  viewerHasAccess: boolean;
+  viewerHasBookmarked: boolean;
+};
 
 export interface Viewer {
   id: string;
@@ -80,22 +92,34 @@ export class ResourcesService {
     if (sort === 'relevance' && viewer) {
       const affinity = await this.personalization.affinityFor(viewer.id);
       if (affinity.size) {
-        const window = await this.prisma.resource.findMany({
-          where,
-          select: CARD_SELECT,
-          orderBy: { createdAt: 'desc' },
-          take: this.personalization.candidateWindow(),
-        });
-        const ranked = rankItems(
-          window,
+        const tags = affinityKeys(affinity, CANDIDATE_TAG_LIMIT);
+        const { items, meta } = await personalizedFeed({
+          personalization: this.personalization,
           affinity,
-          (item) => 2 * item._count.bookmarks + item._count.downloads,
-        );
-        const { items, meta } = this.personalization.paginate(
-          ranked,
           page,
           limit,
-        );
+          sources: {
+            total: () => this.prisma.resource.count({ where }),
+            matched: (take) =>
+              this.prisma.resource.findMany({
+                where: { AND: [where, { tags: { hasSome: tags } }] },
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            recent: (take, excludeIds) =>
+              this.prisma.resource.findMany({
+                where: excludeIds.length
+                  ? { AND: [where, { id: { notIn: excludeIds } }] }
+                  : where,
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            engagement: (item) =>
+              2 * item._count.bookmarks + item._count.downloads,
+          },
+        });
         return this.project(items, meta, viewer);
       }
     }
@@ -230,12 +254,14 @@ export class ResourcesService {
       create: { resourceId: id, userId },
       update: {},
     });
+    await this.personalization.invalidate(userId);
   }
 
   async unbookmark(id: string, userId: string) {
     await this.prisma.resourceBookmark.deleteMany({
       where: { resourceId: id, userId },
     });
+    await this.personalization.invalidate(userId);
   }
 
   async download(id: string, viewer: Viewer) {
@@ -266,6 +292,8 @@ export class ResourcesService {
 
     if (viewer.role !== Role.ADMIN && viewer.id !== resource.uploaderId) {
       await this.chargeOnce(resource.id, viewer.id);
+      // A download is an affinity signal.
+      await this.personalization.invalidate(viewer.id);
     }
 
     return {
@@ -304,7 +332,10 @@ export class ResourcesService {
     }
   }
 
-  private async enrich(rows: Card[], viewer?: Viewer) {
+  private async enrich(
+    rows: ScoredCard[],
+    viewer?: Viewer,
+  ): Promise<EnrichedCard[]> {
     if (!viewer) {
       return rows.map((row) => ({
         ...row,
@@ -340,10 +371,10 @@ export class ResourcesService {
   }
 
   private async project(
-    rows: (Card & { matchScore?: number })[],
+    rows: ScoredCard[],
     meta: object,
     viewer?: Viewer,
-  ) {
+  ): Promise<{ data: EnrichedCard[]; meta: object }> {
     return { data: await this.enrich(rows, viewer), meta };
   }
 

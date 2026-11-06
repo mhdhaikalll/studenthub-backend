@@ -8,7 +8,11 @@ import { NotificationType, Prisma } from '@prisma/client';
 import { normalizeContentTags, normalizeTag } from '../common/tags';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PersonalizationService } from '../personalization/personalization.service';
-import { rankItems } from '../personalization/personalization.util';
+import { CANDIDATE_TAG_LIMIT } from '../personalization/personalization.constants';
+import {
+  affinityKeys,
+  personalizedFeed,
+} from '../personalization/personalized-feed';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateCommentDto,
@@ -42,6 +46,8 @@ const CARD_SELECT = {
 
 type Card = Prisma.DiscussionGetPayload<{ select: typeof CARD_SELECT }>;
 
+type ScoredCard = Card & { matchScore?: number };
+
 export interface Viewer {
   id: string;
   role: string;
@@ -73,23 +79,34 @@ export class DiscussionsService {
     if (sort === 'relevance' && viewer) {
       const affinity = await this.personalization.affinityFor(viewer.id);
       if (affinity.size) {
-        const window = await this.prisma.discussion.findMany({
-          where,
-          select: CARD_SELECT,
-          orderBy: { createdAt: 'desc' },
-          take: this.personalization.candidateWindow(),
-        });
-        const ranked = rankItems(
-          window,
+        const tags = affinityKeys(affinity, CANDIDATE_TAG_LIMIT);
+        const { items, meta } = await personalizedFeed({
+          personalization: this.personalization,
           affinity,
-          (item) =>
-            Math.max(0, item.score) + 2 * Math.log(1 + item.commentCount),
-        );
-        const { items, meta } = this.personalization.paginate(
-          ranked,
           page,
           limit,
-        );
+          sources: {
+            total: () => this.prisma.discussion.count({ where }),
+            matched: (take) =>
+              this.prisma.discussion.findMany({
+                where: { AND: [where, { tags: { hasSome: tags } }] },
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            recent: (take, excludeIds) =>
+              this.prisma.discussion.findMany({
+                where: excludeIds.length
+                  ? { AND: [where, { id: { notIn: excludeIds } }] }
+                  : where,
+                select: CARD_SELECT,
+                orderBy: { createdAt: 'desc' },
+                take,
+              }),
+            engagement: (item) =>
+              Math.max(0, item.score) + 2 * Math.log(1 + item.commentCount),
+          },
+        });
         return this.project(items, meta, viewer);
       }
     }
@@ -336,6 +353,9 @@ export class DiscussionsService {
       };
     });
 
+    // A vote changes affinity, so the cached profile must not outlive it.
+    await this.personalization.invalidate(userId);
+
     // Derived from the transaction, so a stale second read cannot disagree with it.
     return { score, viewerVote: removed ? 0 : value };
   }
@@ -347,6 +367,8 @@ export class DiscussionsService {
       await tx.discussionVote.deleteMany({ where: { discussionId, userId } });
       return this.recomputeScore(tx, discussionId);
     });
+
+    await this.personalization.invalidate(userId);
 
     return { score, viewerVote: 0 };
   }
@@ -404,10 +426,16 @@ export class DiscussionsService {
   }
 
   private async project(
-    rows: (Card & { matchScore?: number })[],
+    rows: ScoredCard[],
     meta: object,
     viewer?: Viewer,
-  ) {
+  ): Promise<{
+    data: (ScoredCard & {
+      viewerVote: number;
+      viewerHasVoted: boolean;
+    })[];
+    meta: object;
+  }> {
     const votes = viewer
       ? await this.prisma.discussionVote.findMany({
           where: {
