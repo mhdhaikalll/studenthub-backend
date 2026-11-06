@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
 import { DiscussionsModule } from '../discussions/discussions.module';
-import { MENTORING_QUEUE } from '../mentoring/mentoring-processor';
+import { MENTORING_QUEUE } from '../mentoring/mentoring.constants';
 import { MentoringModule } from '../mentoring/mentoring.module';
 import { redisUrl } from '../redis/redis.config';
 import { StorageModule } from '../storage/storage.module';

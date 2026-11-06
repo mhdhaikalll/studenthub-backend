@@ -9,9 +9,23 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Role } from '@prisma/client';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import { CurrentUser, Roles } from '../auth/auth.decorators';
 import type { AuthUser } from '../auth/auth.decorators';
 import { RolesGuard } from '../auth/guards/roles.guard';
+import {
+  ApiForbiddenError,
+  ApiUnauthorizedError,
+} from '../common/swagger/api-responses';
+import {
+  SystemHealthDto,
+  SystemMetricsDto,
+} from '../common/swagger/system-response.dto';
 import { DiscussionsService } from '../discussions/discussions.service';
 import { AdminService } from './admin.service';
 import {
@@ -27,6 +41,8 @@ import {
 
 // The global RolesGuard covers this, but an explicit guard keeps admin routes safe
 // even if the APP_GUARD registration changes.
+@ApiTags('Admin')
+@ApiBearerAuth()
 @Controller('admin')
 @Roles(Role.ADMIN)
 @UseGuards(RolesGuard)
@@ -37,11 +53,27 @@ export class AdminController {
   ) {}
 
   @Get('system-health')
+  @ApiOperation({
+    summary: 'Probe the database, Redis and object storage',
+    description:
+      'Each dependency is probed with a 2s timeout. Status is "degraded" only when the database fails; Redis and storage failures appear in checks without failing the whole endpoint.',
+  })
+  @ApiResponse({ status: 200, type: SystemHealthDto })
+  @ApiUnauthorizedError()
+  @ApiForbiddenError()
   health() {
     return this.admin.health();
   }
 
   @Get('system-metrics')
+  @ApiOperation({
+    summary: 'Read process metrics and mentoring queue depth',
+    description:
+      'Event loop lag, CPU since the previous call, and BullMQ job counts. Queue is null when REDIS_URL is unset, because no queue is registered then.',
+  })
+  @ApiResponse({ status: 200, type: SystemMetricsDto })
+  @ApiUnauthorizedError()
+  @ApiForbiddenError()
   metrics() {
     return this.admin.metrics();
   }

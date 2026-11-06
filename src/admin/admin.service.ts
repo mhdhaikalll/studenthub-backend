@@ -6,12 +6,12 @@ import {
   Optional,
 } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
+import { StorageDisk } from '@nestjs/storage';
 import { Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
-import { MENTORING_QUEUE } from '../mentoring/mentoring-processor';
+import { MENTORING_QUEUE } from '../mentoring/mentoring.constants';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
-import { StorageDisk } from '@nestjs/storage';
 import {
   ListDiscussionsDto,
   ListMentorsDto,
@@ -19,6 +19,9 @@ import {
   ListWorkspacesDto,
   UpdateUserDto,
 } from './dto/admin.dto';
+
+// A dependency that has not answered in this long is reported as down, not awaited.
+const PROBE_TIMEOUT_MS = 2_000;
 
 const USER_SELECT = {
   id: true,
@@ -104,12 +107,10 @@ export class AdminService {
   async health() {
     const [database, redis, storage] = await Promise.all([
       this.check(() => this.prisma.$queryRaw`SELECT 1`),
-      this.check(async () => {
-        if (!this.redis.client) {
-          return;
-        }
-        await this.redis.ping();
-      }),
+      // Reporting "up" for a dependency that is not installed is a false signal.
+      this.redis.configured
+        ? this.check(() => this.redis.ping())
+        : Promise.resolve('not-configured'),
       // A HEAD for a key that never exists: proves the disk answers without writing.
       this.check(() => this.storage.exists('health/probe')),
     ]);
@@ -179,12 +180,25 @@ export class AdminService {
   }
 
   // Errors are reduced to a name: a driver message can carry the connection string.
+  // A probe that never settles would make the endpoint hang, so each one is bounded.
   private async check(probe: () => Promise<unknown>): Promise<string> {
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await probe();
+      await Promise.race([
+        probe(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const timeout = new Error(`probe exceeded ${PROBE_TIMEOUT_MS}ms`);
+            timeout.name = 'TimeoutError';
+            reject(timeout);
+          }, PROBE_TIMEOUT_MS);
+        }),
+      ]);
       return 'up';
     } catch (error) {
       return (error as { name?: string }).name ?? 'down';
+    } finally {
+      clearTimeout(timer);
     }
   }
 

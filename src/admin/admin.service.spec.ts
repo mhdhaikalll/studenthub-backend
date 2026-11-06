@@ -35,7 +35,11 @@ function build({
     $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]),
   } as unknown as PrismaService;
 
-  const redis = { client: null, ping: jest.fn() } as unknown as RedisService;
+  const redis = {
+    client: null,
+    configured: false,
+    ping: jest.fn(),
+  } as unknown as RedisService;
   const storage = {
     exists: jest.fn().mockResolvedValue(false),
   } as unknown as StorageDisk;
@@ -49,6 +53,7 @@ function build({
     findMany,
     storage,
     queue,
+    redis,
   };
 }
 
@@ -112,7 +117,7 @@ describe('AdminService.health', () => {
     expect(health.status).toBe('ok');
     expect(health.checks).toEqual({
       database: 'up',
-      redis: 'up',
+      redis: 'not-configured',
       storage: 'up',
     });
     expect(JSON.stringify(health)).not.toMatch(
@@ -140,6 +145,30 @@ describe('AdminService.health', () => {
     const health = await service.health();
     expect(health.status).toBe('ok');
     expect(health.checks.storage).toBe('Error');
+  });
+
+  it('probes Redis when it is configured', async () => {
+    const { service, redis } = build();
+    const mock = redis as unknown as { configured: boolean; ping: jest.Mock };
+    mock.configured = true;
+
+    const health = await service.health();
+    expect(health.checks.redis).toBe('up');
+    expect(mock.ping).toHaveBeenCalled();
+  });
+
+  it('reports a hung dependency as down instead of hanging', async () => {
+    jest.useFakeTimers();
+    const { service, storage } = build();
+    (storage.exists as jest.Mock).mockReturnValue(new Promise(() => undefined));
+
+    const pending = service.health();
+    await jest.advanceTimersByTimeAsync(2_000);
+    const health = await pending;
+
+    expect(health.checks.storage).toBe('TimeoutError');
+    expect(health.status).toBe('ok');
+    jest.useRealTimers();
   });
 });
 
