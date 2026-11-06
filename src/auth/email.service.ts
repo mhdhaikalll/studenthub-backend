@@ -1,31 +1,5 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
-
-export const MAIL_TRANSPORT = 'MAIL_TRANSPORT';
-
-// Narrow port: a real provider (SMTP, SES, Resend) only has to implement this.
-export interface MailTransport {
-  send(to: string, subject: string, body: string): Promise<void>;
-}
-
-// Development stand-in. Logs the message body so the link is reachable from the
-// console; refuses to exist in production so a misconfiguration fails loudly.
-@Injectable()
-export class LocalLogTransport implements MailTransport {
-  private readonly logger = new Logger(LocalLogTransport.name);
-
-  constructor() {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error(
-        'MAIL_TRANSPORT is not configured: refusing to log verification links in production',
-      );
-    }
-  }
-
-  send(to: string, subject: string, body: string): Promise<void> {
-    this.logger.log(`[mail] to=${to} subject="${subject}"\n${body}`);
-    return Promise.resolve();
-  }
-}
+import { Injectable, Logger } from '@nestjs/common';
+import { Mailer } from '@nestjs/mail';
 
 const APP_URL = () => process.env.APP_URL ?? 'http://localhost:3000';
 
@@ -36,9 +10,7 @@ const APP_URL = () => process.env.APP_URL ?? 'http://localhost:3000';
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
 
-  constructor(
-    @Inject(MAIL_TRANSPORT) private readonly transport: MailTransport,
-  ) {}
+  constructor(private readonly mailer: Mailer) {}
 
   sendVerification(email: string, token: string): Promise<void> {
     return this.deliver(
@@ -57,9 +29,15 @@ export class EmailService {
   }
 
   private deliver(email: string, subject: string, body: string): Promise<void> {
-    return this.transport.send(email, subject, body).catch((error: Error) => {
-      // Swallowed on purpose: the caller has already committed its transaction.
-      this.logger.error(`Mail delivery failed for ${email}: ${error.message}`);
-    });
+    // Mailer already retries transient failures; this only stops one from escaping
+    // into a request that has already committed.
+    return this.mailer
+      .send({ to: email, subject, text: body })
+      .then(() => undefined)
+      .catch((error: Error) => {
+        this.logger.error(
+          `Mail delivery failed for ${email}: ${error.message}`,
+        );
+      });
   }
 }
