@@ -1,4 +1,9 @@
-import { LocalDisk, S3Disk, StorageDisk } from '@nestjs/storage';
+import {
+  StorageModuleOptions,
+  LocalDisk,
+  S3Disk,
+  StorageDisk,
+} from '@nestjs/storage';
 
 // Disk choice from configuration: R2 in production, local disk otherwise, so dev
 // needs no bucket credentials.
@@ -15,4 +20,10 @@ export function createStorageDisk(): StorageDisk {
       secretAccessKey: process.env.R2_SECRET_ACCESS_KEY ?? '',
     },
   });
+}
+
+// See mailModuleOptions(): a `forRootAsync` factory resolves only what it is
+// handed through `imports`, so it reads the environment instead of injecting.
+export function storageModuleOptions(): StorageModuleOptions {
+  return { disks: { default: createStorageDisk() }, default: 'default' };
 }

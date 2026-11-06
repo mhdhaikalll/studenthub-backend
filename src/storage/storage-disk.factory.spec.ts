@@ -1,5 +1,8 @@
 import { LocalDisk, S3Disk } from '@nestjs/storage';
-import { createStorageDisk } from './storage-disk.factory';
+import {
+  createStorageDisk,
+  storageModuleOptions,
+} from './storage-disk.factory';
 
 describe('createStorageDisk', () => {
   const original = { ...process.env };
@@ -28,5 +31,20 @@ describe('createStorageDisk', () => {
     delete process.env.R2_ACCESS_KEY_ID;
     delete process.env.R2_SECRET_ACCESS_KEY;
     expect(() => createStorageDisk()).toThrow(/credentials/);
+  });
+});
+
+describe('storageModuleOptions', () => {
+  // A factory that took constructor parameters would compile and then fail at
+  // boot with UnknownDependenciesException; zero arity proves it injects nothing.
+  it('is injectable-free so forRootAsync can call it directly', () => {
+    expect(storageModuleOptions.length).toBe(0);
+  });
+
+  it('names the disk default so StorageDisk resolves to it', () => {
+    delete process.env.STORAGE_DRIVER;
+    const options = storageModuleOptions();
+    expect(options.default).toBe('default');
+    expect(options.disks?.default).toBeInstanceOf(LocalDisk);
   });
 });

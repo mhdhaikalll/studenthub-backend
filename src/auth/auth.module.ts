@@ -6,19 +6,14 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { EmailService } from './email.service';
 import { jwtOptions } from './jwt.config';
-import { createMailTransport } from './mail-transport.factory';
+import { mailModuleOptions } from './mail-transport.factory';
 import { JwtStrategy } from './strategies/jwt.strategy';
 
 @Module({
   imports: [
     PassportModule,
     JwtModule.registerAsync({ useFactory: jwtOptions }),
-    MailModule.forRootAsync({
-      useFactory: () => ({
-        transport: createMailTransport(),
-        from: process.env.MAIL_FROM ?? 'StudentHub <no-reply@studenthub.local>',
-      }),
-    }),
+    MailModule.forRootAsync({ useFactory: mailModuleOptions }),
   ],
   controllers: [AuthController],
   providers: [AuthService, EmailService, JwtStrategy],
