@@ -17,7 +17,10 @@ const BCRYPT_ROUNDS = 12;
 const VERIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
 const RESET_TTL_MS = 15 * 60 * 1000;
 
-export type SafeUser = Omit<User, 'passwordHash' | 'points' | 'tokenVersion'>;
+export type SafeUser = Omit<
+  User,
+  'passwordHash' | 'points' | 'tokenVersion' | 'suspendedUntil'
+>;
 
 const SAFE_USER_SELECT = {
   id: true,
@@ -104,6 +107,11 @@ export class AuthService {
     }
     if (!user.isEmailVerified) {
       throw new UnauthorizedException('Verify your email first');
+    }
+    if (user.suspendedUntil && user.suspendedUntil > new Date()) {
+      throw new UnauthorizedException(
+        `Account suspended until ${user.suspendedUntil.toISOString()}`,
+      );
     }
 
     const accessToken = await this.jwt.signAsync({
@@ -207,10 +215,12 @@ export class AuthService {
   }
 
   private toSafeUser(user: User): SafeUser {
-    const { passwordHash, points, tokenVersion, ...safe } = user;
+    const { passwordHash, points, tokenVersion, suspendedUntil, ...safe } =
+      user;
     void passwordHash;
     void points;
     void tokenVersion;
+    void suspendedUntil;
     return safe;
   }
 }

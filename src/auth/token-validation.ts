@@ -16,11 +16,16 @@ export async function validateClaims(
       role: true,
       isEmailVerified: true,
       tokenVersion: true,
+      suspendedUntil: true,
     },
   });
 
   if (!user || !user.isEmailVerified) {
     throw new UnauthorizedException();
+  }
+  // A moderation lock is a timestamp, not a flag: no job is needed to lift it.
+  if (user.suspendedUntil && user.suspendedUntil > new Date()) {
+    throw new UnauthorizedException('Account suspended');
   }
   // Legacy tokens carry no version and cannot prove they predate a revocation.
   if (payload.ver === undefined || payload.ver !== user.tokenVersion) {

@@ -16,6 +16,7 @@ const validUser = {
   role: Role.STUDENT,
   isEmailVerified: true,
   tokenVersion: 0,
+  suspendedUntil: null as Date | null,
 };
 
 describe('validateClaims', () => {
@@ -70,5 +71,27 @@ describe('validateClaims', () => {
       { select: Record<string, unknown> },
     ][];
     expect(calls[0][0].select).not.toHaveProperty('passwordHash');
+  });
+
+  it('rejects a suspended account until the lock expires', async () => {
+    const { prisma } = build({
+      ...validUser,
+      suspendedUntil: new Date(Date.now() + 60_000),
+    });
+
+    await expect(
+      validateClaims(prisma, { sub: 'u1', role: Role.STUDENT, ver: 0 }),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('accepts an account whose lock already expired', async () => {
+    const { prisma } = build({
+      ...validUser,
+      suspendedUntil: new Date(Date.now() - 60_000),
+    });
+
+    await expect(
+      validateClaims(prisma, { sub: 'u1', role: Role.STUDENT, ver: 0 }),
+    ).resolves.toEqual({ id: 'u1', role: Role.STUDENT });
   });
 });

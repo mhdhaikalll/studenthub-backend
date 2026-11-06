@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, UnauthorizedException } from '@nestjs/common';
 import type { JwtService } from '@nestjs/jwt';
 import type { PointsService } from '../points/points.service';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -179,5 +179,42 @@ describe('AuthService.resendVerification', () => {
 
     await service.resendVerification(REGISTER.email);
     expect(upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe('AuthService.login', () => {
+  const LOGIN = { email: REGISTER.email, password: 'Sup3rSecret!' };
+
+  const verified = {
+    id: 'u1',
+    email: REGISTER.email,
+    passwordHash: 'hashed',
+    isEmailVerified: true,
+    suspendedUntil: null as Date | null,
+    tokenVersion: 0,
+  };
+
+  it('rejects a suspended account even with a valid password', async () => {
+    const { service, findUnique } = build();
+    findUnique.mockResolvedValue({
+      ...verified,
+      suspendedUntil: new Date(Date.now() + 60_000),
+    });
+
+    await expect(service.login(LOGIN)).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('logs in once the suspension has expired', async () => {
+    const signAsync = jest.fn().mockResolvedValue('token');
+    const { service, findUnique } = build();
+    (service as unknown as { jwt: unknown }).jwt = { signAsync };
+    findUnique.mockResolvedValue({
+      ...verified,
+      suspendedUntil: new Date(Date.now() - 60_000),
+    });
+
+    await expect(service.login(LOGIN)).resolves.toMatchObject({
+      accessToken: 'token',
+    });
   });
 });

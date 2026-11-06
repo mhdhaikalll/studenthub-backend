@@ -58,10 +58,18 @@ export class SocketAuthService {
     // revoked token version cannot keep a socket alive.
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, isEmailVerified: true, tokenVersion: true },
+      select: {
+        id: true,
+        isEmailVerified: true,
+        tokenVersion: true,
+        suspendedUntil: true,
+      },
     });
     if (!user?.isEmailVerified) {
       throw new Error('account not eligible');
+    }
+    if (user.suspendedUntil && user.suspendedUntil > new Date()) {
+      throw new Error('account suspended');
     }
     if (payload.ver === undefined || payload.ver !== user.tokenVersion) {
       throw new Error('token revoked');
@@ -107,10 +115,15 @@ export class SocketAuthService {
 
     const user = await this.prisma.user.findUnique({
       where: { id: data.userId },
-      select: { isEmailVerified: true, tokenVersion: true },
+      select: {
+        isEmailVerified: true,
+        tokenVersion: true,
+        suspendedUntil: true,
+      },
     });
     if (
       !user?.isEmailVerified ||
+      (user.suspendedUntil && user.suspendedUntil > new Date()) ||
       data.ver === undefined ||
       data.ver !== user.tokenVersion
     ) {
