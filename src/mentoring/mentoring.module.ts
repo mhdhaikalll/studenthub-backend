@@ -3,6 +3,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PersonalizationModule } from '../personalization/personalization.module';
 import { redisUrl } from '../redis/redis.config';
+import { ReportsModule } from '../reports/reports.module';
 import { WorkspacesModule } from '../workspaces/workspaces.module';
 import { MENTORING_QUEUE } from './mentoring.constants';
 import { MentoringProcessor } from './mentoring-processor';
@@ -29,6 +30,7 @@ const queue = redisUrl()
   imports: [
     NotificationsModule,
     PersonalizationModule,
+    ReportsModule,
     WorkspacesModule,
     ...queue,
   ],

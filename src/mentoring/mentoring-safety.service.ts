@@ -3,77 +3,31 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { MentoringRequestStatus, NotificationType, Role } from '@prisma/client';
-import { NotificationsService } from '../notifications/notifications.service';
+import { MentoringRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { ReportsService } from '../reports/reports.service';
 import { CreateReportDto } from './dto/safety.dto';
 
 @Injectable()
 export class MentoringSafetyService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly notifications: NotificationsService,
+    private readonly reports: ReportsService,
   ) {}
 
-  // The target is derived, never supplied: a report can only be against a co-participant.
+  // Delegates to the shared report module so one admin queue sees every report.
   async report(reporterId: string, dto: CreateReportDto) {
-    const space = await this.prisma.mentoringWorkspace.findFirst({
-      where: {
-        id: dto.workspaceId,
-        OR: [{ mentorId: reporterId }, { menteeId: reporterId }],
-      },
-      select: { id: true, mentorId: true, menteeId: true },
+    return this.reports.create(reporterId, {
+      targetType: 'MENTORING',
+      targetId: dto.workspaceId,
+      contextId: dto.sessionId,
+      reason: dto.reason,
+      details: dto.details,
     });
-    if (!space) {
-      throw new NotFoundException('Mentoring space not found');
-    }
-
-    if (dto.sessionId) {
-      const session = await this.prisma.mentoringSession.findFirst({
-        where: { id: dto.sessionId, workspaceId: space.id },
-        select: { id: true },
-      });
-      if (!session) {
-        throw new BadRequestException('Session does not belong to this space');
-      }
-    }
-
-    const targetUserId =
-      space.mentorId === reporterId ? space.menteeId : space.mentorId;
-
-    const report = await this.prisma.mentoringReport.create({
-      data: {
-        reporterId,
-        targetUserId,
-        workspaceId: space.id,
-        sessionId: dto.sessionId ?? null,
-        reason: dto.reason,
-        details: dto.details,
-      },
-    });
-
-    const admins = await this.prisma.user.findMany({
-      where: { role: Role.ADMIN },
-      select: { id: true },
-    });
-    for (const admin of admins) {
-      await this.notifications.create({
-        userId: admin.id,
-        type: NotificationType.MENTORING_REPORT,
-        title: 'Mentoring report filed',
-        message: `A ${dto.reason.toLowerCase().replace(/_/g, ' ')} report needs review`,
-        referenceId: report.id,
-      });
-    }
-
-    return report;
   }
 
   async myReports(userId: string) {
-    return this.prisma.mentoringReport.findMany({
-      where: { reporterId: userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.reports.mine(userId, { targetType: 'MENTORING' });
   }
 
   // One-way and idempotent; blocking also kills any live invitation between the pair.

@@ -7,91 +7,30 @@ import {
   Patch,
   Query,
 } from '@nestjs/common';
-import { MentoringReportStatus, Role } from '@prisma/client';
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
-import { Roles } from '../auth/auth.decorators';
-import { PrismaService } from '../prisma/prisma.service';
-import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '@prisma/client';
+import { Role } from '@prisma/client';
+import { CurrentUser, Roles } from '../auth/auth.decorators';
+import type { AuthUser } from '../auth/auth.decorators';
+import { DecideReportDto, ListReportsDto } from '../reports/dto/report.dto';
+import { ReportsService } from '../reports/reports.service';
 
-class ModerationDto {
-  @IsIn(['REVIEWED', 'DISMISSED', 'ACTIONED'])
-  status!: 'REVIEWED' | 'DISMISSED' | 'ACTIONED';
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(1000)
-  adminNote?: string;
-}
-
-class AdminReportsQueryDto {
-  @IsOptional()
-  @IsIn(['PENDING', 'REVIEWED', 'DISMISSED', 'ACTIONED'])
-  status?: MentoringReportStatus;
-}
-
+// Mentoring reports live in the shared Report table, so this keeps the legacy
+// /admin/mentoring/reports paths working without a second model.
 @Controller('admin/mentoring')
 @Roles(Role.ADMIN)
 export class MentoringAdminController {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly notifications: NotificationsService,
-  ) {}
+  constructor(private readonly reports: ReportsService) {}
 
   @Get('reports')
-  reports(@Query() query: AdminReportsQueryDto) {
-    return this.prisma.mentoringReport.findMany({
-      where: query.status ? { status: query.status } : {},
-      select: {
-        id: true,
-        reporterId: true,
-        targetUserId: true,
-        workspaceId: true,
-        sessionId: true,
-        reason: true,
-        details: true,
-        status: true,
-        adminNote: true,
-        reviewedAt: true,
-        createdAt: true,
-        reporter: { select: { id: true, fullName: true } },
-        target: { select: { id: true, fullName: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+  list(@Query() query: ListReportsDto) {
+    return this.reports.list({ ...query, targetType: 'MENTORING' });
   }
 
-  // ACTIONED deactivates the reported mentor profile, keeping the history.
   @Patch('reports/:id')
-  async decide(
+  decide(
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: ModerationDto,
+    @Body() dto: DecideReportDto,
   ) {
-    const report = await this.prisma.mentoringReport.update({
-      where: { id },
-      data: {
-        status: dto.status,
-        adminNote: dto.adminNote ?? null,
-        reviewedAt: new Date(),
-      },
-      select: { id: true, targetUserId: true, reporterId: true, status: true },
-    });
-
-    if (dto.status === 'ACTIONED') {
-      await this.prisma.mentoringProfile.updateMany({
-        where: { userId: report.targetUserId },
-        data: { isActive: false },
-      });
-    }
-
-    await this.notifications.create({
-      userId: report.reporterId,
-      type: NotificationType.MENTORING_REPORT,
-      title: 'Report resolved',
-      message: `Your report was ${dto.status.toLowerCase()}`,
-      referenceId: report.id,
-    });
-
-    return report;
+    return this.reports.decide(id, user.id, dto);
   }
 }
