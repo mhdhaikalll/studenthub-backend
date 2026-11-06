@@ -1,19 +1,17 @@
 import { Module } from '@nestjs/common';
-import { LocalStorageDriver } from './local-storage.driver';
-import { R2StorageDriver } from './r2-storage.driver';
-import { STORAGE_DRIVER } from './storage.types';
+import { StorageModule as NestStorageModule } from '@nestjs/storage';
+import { createStorageDisk } from './storage-disk.factory';
 
+// The default disk is injectable as StorageDisk, which is what every caller uses.
 @Module({
-  providers: [
-    {
-      provide: STORAGE_DRIVER,
-      // Local disk until R2 credentials exist; the resource module only sees StorageDriver.
-      useFactory: () =>
-        process.env.STORAGE_DRIVER === 'r2'
-          ? new R2StorageDriver()
-          : new LocalStorageDriver(),
-    },
+  imports: [
+    NestStorageModule.forRootAsync({
+      useFactory: () => ({
+        disks: { default: createStorageDisk() },
+        default: 'default',
+      }),
+    }),
   ],
-  exports: [STORAGE_DRIVER],
+  exports: [NestStorageModule],
 })
 export class StorageModule {}

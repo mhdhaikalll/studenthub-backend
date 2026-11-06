@@ -1,4 +1,5 @@
 import { HttpException } from '@nestjs/common';
+import { StorageFileNotFoundError } from '@nestjs/storage';
 import { Role } from '@prisma/client';
 import {
   InsufficientPointsError,
@@ -6,7 +7,7 @@ import {
 } from '../points/points.service';
 import { PersonalizationService } from '../personalization/personalization.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { StorageDriver } from '../storage/storage.types';
+import type { StorageDisk } from '@nestjs/storage';
 import { ResourcesService } from './resources.service';
 import { TextExtractionService } from './text-extraction.service';
 
@@ -41,8 +42,16 @@ function build({ entitled = false, points = 5, stored = true } = {}) {
   } as unknown as PrismaService;
 
   const storage = {
-    get: jest.fn().mockResolvedValue(stored ? Buffer.from('bytes') : null),
-  } as unknown as StorageDriver;
+    getBuffer: jest
+      .fn()
+      .mockImplementation(() =>
+        stored
+          ? Promise.resolve(Buffer.from('bytes'))
+          : Promise.reject(
+              new StorageFileNotFoundError('resources/2026/x.pdf'),
+            ),
+      ),
+  } as unknown as StorageDisk;
 
   const chargeDownload = jest
     .fn()

@@ -9,6 +9,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, Role } from '@prisma/client';
+import { StorageDisk, StorageFileNotFoundError } from '@nestjs/storage';
 import { normalizeContentTags, normalizeTag } from '../common/tags';
 import {
   InsufficientPointsError,
@@ -18,8 +19,6 @@ import { DOWNLOAD_COST } from '../points/points.constants';
 import { PersonalizationService } from '../personalization/personalization.service';
 import { rankItems } from '../personalization/personalization.util';
 import { PrismaService } from '../prisma/prisma.service';
-import { STORAGE_DRIVER } from '../storage/storage.types';
-import type { StorageDriver } from '../storage/storage.types';
 import { TextExtractionService } from './text-extraction.service';
 import { CANDIDATE_SELECT, findDuplicate } from './duplicate-check';
 import { storageKey, validateUpload } from './file-validation';
@@ -68,7 +67,7 @@ export class ResourcesService {
     private readonly points: PointsService,
     private readonly personalization: PersonalizationService,
     private readonly extraction: TextExtractionService,
-    @Inject(STORAGE_DRIVER) private readonly storage: StorageDriver,
+    @Inject(StorageDisk) private readonly storage: StorageDisk,
   ) {}
 
   async list(query: ListResourcesDto, viewer?: Viewer) {
@@ -162,7 +161,7 @@ export class ResourcesService {
     }
 
     const key = storageKey(extension);
-    await this.storage.put(key, buffer, mimeType);
+    await this.storage.put(key, buffer, { contentType: mimeType });
 
     try {
       const created = await this.prisma.$transaction(async (tx) => {
@@ -254,9 +253,15 @@ export class ResourcesService {
       throw new NotFoundException('Resource not found');
     }
 
-    const bytes = await this.storage.get(resource.fileKey);
-    if (!bytes) {
-      throw new NotFoundException('File missing from storage');
+    // The disk throws for a missing key; the controller needs a 404, not a 500.
+    let bytes: Buffer;
+    try {
+      bytes = await this.storage.getBuffer(resource.fileKey);
+    } catch (error) {
+      if (error instanceof StorageFileNotFoundError) {
+        throw new NotFoundException('File missing from storage');
+      }
+      throw error;
     }
 
     if (viewer.role !== Role.ADMIN && viewer.id !== resource.uploaderId) {
