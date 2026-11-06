@@ -1,11 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
+import { MENTORING_QUEUE, SWEEP_INTERVAL_MS } from './mentoring.constants';
 import { MentoringExpiryService } from './mentoring-expiry.service';
 
-export const MENTORING_QUEUE = 'mentoring';
 const SWEEP_JOB = 'sweep';
-const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 // The worker half. BullMQ deduplicates the repeat across replicas, so no lock is needed.
 @Processor(MENTORING_QUEUE)

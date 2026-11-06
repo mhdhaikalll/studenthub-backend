@@ -16,6 +16,11 @@ export const MAX_AVAILABILITY_DAYS = 31;
 export const REMINDER_24H_MS = 24 * 60 * 60 * 1000;
 export const REMINDER_1H_MS = 60 * 60 * 1000;
 
+// How often reminders and proposal expiry are swept, whether BullMQ or the
+// no-Redis interval drives it. Both schedulers must agree.
+export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+export const MENTORING_QUEUE = 'mentoring';
+
 export const MENTOR_WEIGHTS = {
   expertise: 3,
   course: 2,

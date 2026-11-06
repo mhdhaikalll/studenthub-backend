@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import {
   MentoringSessionEventType,
   MentoringSessionStatus,
@@ -7,13 +7,17 @@ import {
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { redisUrl } from '../redis/redis.config';
-import { REMINDER_1H_MS, REMINDER_24H_MS } from './mentoring.constants';
+import {
+  REMINDER_1H_MS,
+  REMINDER_24H_MS,
+  SWEEP_INTERVAL_MS,
+} from './mentoring.constants';
 import { endOf } from './mentoring.time';
-
-const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class MentoringExpiryService implements OnModuleInit {
+  private readonly logger = new Logger(MentoringExpiryService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
@@ -24,9 +28,13 @@ export class MentoringExpiryService implements OnModuleInit {
     if (redisUrl()) {
       return;
     }
-    const timer = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS);
+    const timer = setInterval(
+      () => void this.sweepGuarded(),
+      SWEEP_INTERVAL_MS,
+    );
     timer.unref?.();
-    void this.sweep();
+    // A failing first sweep must not become an unhandled rejection that kills boot.
+    void this.sweepGuarded();
   }
 
   // Scheduled by MentoringProcessor when Redis is present; every claim is
@@ -40,6 +48,14 @@ export class MentoringExpiryService implements OnModuleInit {
     ]);
 
     return { expiredProposals, reminders24, reminders1 };
+  }
+
+  private async sweepGuarded(): Promise<void> {
+    try {
+      await this.sweep();
+    } catch (error) {
+      this.logger.error('Mentoring sweep failed', error as Error);
+    }
   }
 
   private async expireProposals(now: Date) {
