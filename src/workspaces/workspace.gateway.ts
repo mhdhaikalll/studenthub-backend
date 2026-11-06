@@ -13,7 +13,10 @@ import { WsJwtGuard } from '../auth/guards/ws-jwt.guard';
 import { SocketAuthService, extractToken } from '../auth/socket-auth.service';
 import { corsOrigins } from '../common/cors';
 import { RedisService } from '../redis/redis.service';
-import { MESSAGE_RATE_LIMIT, MESSAGE_RATE_WINDOW_MS } from './workspace.policy';
+import {
+  MESSAGE_RATE_WINDOW_MS,
+  withinMessageBudget,
+} from './workspace.policy';
 import { WorkspacesService } from './workspaces.service';
 
 @WebSocketGateway({
@@ -150,7 +153,7 @@ export class WorkspaceGateway
       MESSAGE_RATE_WINDOW_MS,
     );
     if (shared !== null) {
-      return shared <= MESSAGE_RATE_LIMIT;
+      return withinMessageBudget(shared);
     }
 
     // Redis is optional, so the single-instance budget stays as the fallback.
@@ -164,7 +167,7 @@ export class WorkspaceGateway
       });
       return true;
     }
-    if (budget.count >= MESSAGE_RATE_LIMIT) {
+    if (!withinMessageBudget(budget.count + 1)) {
       return false;
     }
     budget.count += 1;

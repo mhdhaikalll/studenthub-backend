@@ -7,6 +7,8 @@ import {
   canUpdate,
   decodeCursor,
   encodeCursor,
+  MESSAGE_RATE_LIMIT,
+  withinMessageBudget,
 } from './workspace.policy';
 
 describe('role policy', () => {
@@ -30,6 +32,14 @@ describe('role policy', () => {
     expect(canUpdate(WorkspaceRole.MEMBER)).toBe(false);
     expect(canDelete(WorkspaceRole.OWNER)).toBe(true);
     expect(canDelete(WorkspaceRole.ADMIN)).toBe(false);
+  });
+});
+
+describe('message rate budget', () => {
+  it('allows exactly the limit, then refuses the next message', () => {
+    expect(withinMessageBudget(MESSAGE_RATE_LIMIT - 1)).toBe(true);
+    expect(withinMessageBudget(MESSAGE_RATE_LIMIT)).toBe(true);
+    expect(withinMessageBudget(MESSAGE_RATE_LIMIT + 1)).toBe(false);
   });
 });
 

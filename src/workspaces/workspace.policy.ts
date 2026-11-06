@@ -6,6 +6,12 @@ export const MAX_MESSAGE_LENGTH = 4000;
 export const MESSAGE_RATE_LIMIT = 30;
 export const MESSAGE_RATE_WINDOW_MS = 60_000;
 
+// The counter has already been incremented, so this hit is within budget when it
+// is the limit or below; the next one is refused.
+export function withinMessageBudget(hits: number): boolean {
+  return hits <= MESSAGE_RATE_LIMIT;
+}
+
 const RANK: Record<WorkspaceRole, number> = {
   OWNER: 3,
   ADMIN: 2,
