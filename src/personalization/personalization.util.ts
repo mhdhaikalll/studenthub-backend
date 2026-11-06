@@ -10,6 +10,7 @@ import {
   AffinityMap,
   RankedItem,
   ScorableItem,
+  SortableRow,
   TaggedRow,
 } from './personalization.types';
 
@@ -94,6 +95,20 @@ export function scoreTags(tags: string[], affinity: AffinityMap): number {
   return Math.min(1, total);
 }
 
+// Single-tag lookup for callers that already drive their own loop.
+export function tagAffinity(tag: string, affinity: AffinityMap): number {
+  const key = tagKey(tag);
+  return key ? (affinity.get(key) ?? 0) : 0;
+}
+
+// Affinity keys in descending strength, capped for scorer inputs (mentors).
+export function topAffinityTags(
+  affinity: AffinityMap,
+  limit: number,
+): string[] {
+  return [...affinity.keys()].slice(0, limit);
+}
+
 export function squash(engagement: number): number {
   return engagement / (engagement + 1);
 }
@@ -113,7 +128,7 @@ export function scoreItem(
 }
 
 // Total order: score desc, createdAt desc, id asc.
-export function compareRanked<T extends ScorableItem>(
+export function compareRanked<T extends SortableRow>(
   a: RankedItem<T>,
   b: RankedItem<T>,
 ): number {
@@ -134,5 +149,15 @@ export function rankItems<T extends ScorableItem>(
       item,
       score: scoreItem(item, affinity, engagement(item)),
     }))
+    .sort(compareRanked);
+}
+
+// Mentors carry their own scorer but share the tie-break order.
+export function rankBy<T extends SortableRow>(
+  items: T[],
+  score: (item: T) => number,
+): RankedItem<T>[] {
+  return items
+    .map((item) => ({ item, score: score(item) }))
     .sort(compareRanked);
 }

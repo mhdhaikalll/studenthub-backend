@@ -1,13 +1,16 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { RedisService } from '../redis/redis.service';
 import {
+  AFFINITY_CACHE_PREFIX,
+  AFFINITY_CACHE_TTL_MS,
   AFFINITY_READ_LIMIT,
   AFFINITY_TAG_LIMIT,
   RELEVANCE_CANDIDATE_WINDOW,
   SIGNAL_WEIGHTS,
 } from './personalization.constants';
-import { buildAffinity } from './personalization.util';
 import { AffinityMap, ScorableItem, TaggedRow } from './personalization.types';
+import { buildAffinity } from './personalization.util';
 
 const take = AFFINITY_READ_LIMIT;
 
@@ -15,10 +18,38 @@ const take = AFFINITY_READ_LIMIT;
 export class PersonalizationService {
   private readonly logger = new Logger(PersonalizationService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly redis?: RedisService,
+  ) {}
 
   // Never throws: a broken affinity read must not turn a list endpoint into a 500.
   async affinityFor(userId: string): Promise<AffinityMap> {
+    const cached = await this.readCache(userId);
+    if (cached) {
+      return cached;
+    }
+
+    const affinity = await this.buildFor(userId);
+    await this.writeCache(userId, affinity);
+    return affinity;
+  }
+
+  // Called after a signal write so the next page reflects it immediately.
+  async invalidate(userId: string): Promise<void> {
+    if (!this.redis?.configured) {
+      return;
+    }
+    try {
+      await this.redis.client!.del(`${AFFINITY_CACHE_PREFIX}${userId}`);
+    } catch (error) {
+      this.logger.warn(
+        `Affinity cache invalidation failed for ${userId}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  private async buildFor(userId: string): Promise<AffinityMap> {
     try {
       const [
         user,
@@ -80,10 +111,6 @@ export class PersonalizationService {
       ]);
 
       const now = new Date();
-      const rowsOf = (
-        rows: { tags: string[]; createdAt: Date }[],
-      ): TaggedRow[] =>
-        rows.map((row) => ({ tags: row.tags, at: row.createdAt }));
 
       const upvoted: TaggedRow[] = [];
       const downvoted: TaggedRow[] = [];
@@ -95,64 +122,18 @@ export class PersonalizationService {
         (vote.value === 1 ? upvoted : downvoted).push(row);
       }
 
-      const affinity = buildAffinity(
-        [
-          {
-            // One row, so the user's stated order decides the positional weight.
-            rows: user?.interest.length
-              ? [{ tags: user.interest, at: now }]
-              : [],
-            baseWeight: SIGNAL_WEIGHTS.interest,
-            decayed: false,
-          },
-          {
-            rows: rowsOf(discussions),
-            baseWeight: SIGNAL_WEIGHTS.authoredDiscussion,
-            decayed: true,
-          },
-          {
-            rows: rowsOf(resources),
-            baseWeight: SIGNAL_WEIGHTS.authoredResource,
-            decayed: true,
-          },
-          { rows: upvoted, baseWeight: SIGNAL_WEIGHTS.upvote, decayed: true },
-          {
-            rows: downvoted,
-            baseWeight: SIGNAL_WEIGHTS.downvote,
-            decayed: true,
-          },
-          {
-            rows: bookmarks.map((row) => ({
-              tags: row.resource.tags,
-              at: row.resource.createdAt,
-            })),
-            baseWeight: SIGNAL_WEIGHTS.bookmark,
-            decayed: true,
-          },
-          {
-            rows: downloads.map((row) => ({
-              tags: row.resource.tags,
-              at: row.resource.createdAt,
-            })),
-            baseWeight: SIGNAL_WEIGHTS.download,
-            decayed: true,
-          },
-          {
-            rows: memberships.map((row) => ({
-              tags: row.workspace.tags,
-              at: row.workspace.createdAt,
-            })),
-            baseWeight: SIGNAL_WEIGHTS.workspace,
-            decayed: true,
-          },
-          {
-            rows: profile
-              ? [{ tags: profile.expertise, at: profile.createdAt }]
-              : [],
-            baseWeight: SIGNAL_WEIGHTS.expertise,
-            decayed: true,
-          },
-        ],
+      const affinity = buildAffinitySignals(
+        {
+          user,
+          discussions,
+          resources,
+          upvoted,
+          downvoted,
+          bookmarks,
+          downloads,
+          memberships,
+          profile,
+        },
         now,
       );
 
@@ -165,8 +146,80 @@ export class PersonalizationService {
     }
   }
 
+  private async readCache(userId: string): Promise<AffinityMap | null> {
+    if (!this.redis?.configured) {
+      return null;
+    }
+    try {
+      const raw = await this.redis.client!.get(
+        `${AFFINITY_CACHE_PREFIX}${userId}`,
+      );
+      if (!raw) {
+        return null;
+      }
+      const entries = JSON.parse(raw) as [string, number][];
+      return new Map(entries);
+    } catch (error) {
+      this.logger.warn(
+        `Affinity cache read failed for ${userId}: ${(error as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  private async writeCache(
+    userId: string,
+    affinity: AffinityMap,
+  ): Promise<void> {
+    if (!this.redis?.configured) {
+      return;
+    }
+    try {
+      await this.redis.client!.set(
+        `${AFFINITY_CACHE_PREFIX}${userId}`,
+        JSON.stringify([...affinity.entries()]),
+        'PX',
+        AFFINITY_CACHE_TTL_MS,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Affinity cache write failed for ${userId}: ${(error as Error).message}`,
+      );
+    }
+  }
+
   candidateWindow(): number {
     return RELEVANCE_CANDIDATE_WINDOW;
+  }
+
+  // Tag-matched rows are fetched first so a niche interest is never crowded out
+  // of the window by newer unrelated rows. Remaining slots are filled by recency.
+  // `truncated` is true when the catalog holds more rows than the window scored,
+  // so the caller reports that the tail is unreachable instead of implying a
+  // complete ordering.
+  async collectCandidates<T>(input: {
+    total: number;
+    window: number;
+    matched: (take: number) => Promise<T[]>;
+    recent: (take: number, excludeIds: string[]) => Promise<T[]>;
+    idOf: (row: T) => string;
+  }): Promise<{ rows: T[]; truncated: boolean }> {
+    const { total, window, matched, recent, idOf } = input;
+
+    if (total <= window) {
+      return { rows: await recent(total, []), truncated: false };
+    }
+
+    const matchedRows = await matched(window);
+    const remaining = window - matchedRows.length;
+    const filler = remaining
+      ? await recent(
+          remaining,
+          matchedRows.map((row) => idOf(row)),
+        )
+      : [];
+
+    return { rows: [...matchedRows, ...filler], truncated: true };
   }
 
   // Only the sliced page is returned, so per-viewer enrichment stays at `limit` rows.
@@ -174,17 +227,20 @@ export class PersonalizationService {
     ranked: { item: T; score: number }[],
     page: number,
     limit: number,
+    options: { total?: number; truncated?: boolean } = {},
   ) {
     const slice = ranked.slice((page - 1) * limit, page * limit);
+    const total = options.total ?? ranked.length;
     return {
       items: slice.map((entry) => ({ ...entry.item, matchScore: entry.score })),
       meta: {
         page,
         limit,
-        total: ranked.length,
-        totalPages: Math.ceil(ranked.length / limit),
+        total,
+        totalPages: Math.ceil(total / limit),
         personalized: true,
         candidateWindow: ranked.length,
+        truncated: options.truncated ?? false,
       },
     };
   }
@@ -197,6 +253,89 @@ export class PersonalizationService {
       totalPages: Math.ceil(total / limit),
       personalized: false,
       candidateWindow: 0,
+      truncated: false,
     };
   }
+}
+
+interface Signals {
+  user: { interest: string[] } | null;
+  discussions: { tags: string[]; createdAt: Date }[];
+  resources: { tags: string[]; createdAt: Date }[];
+  upvoted: TaggedRow[];
+  downvoted: TaggedRow[];
+  bookmarks: { resource: { tags: string[]; createdAt: Date } }[];
+  downloads: { resource: { tags: string[]; createdAt: Date } }[];
+  memberships: { workspace: { tags: string[]; createdAt: Date } }[];
+  profile: { expertise: string[]; createdAt: Date } | null;
+}
+
+function buildAffinitySignals(signals: Signals, now: Date): AffinityMap {
+  const rowsOf = (rows: { tags: string[]; createdAt: Date }[]): TaggedRow[] =>
+    rows.map((row) => ({ tags: row.tags, at: row.createdAt }));
+
+  return buildAffinity(
+    [
+      {
+        // One row, so the user's stated order decides the positional weight.
+        rows: signals.user?.interest.length
+          ? [{ tags: signals.user.interest, at: now }]
+          : [],
+        baseWeight: SIGNAL_WEIGHTS.interest,
+        decayed: false,
+      },
+      {
+        rows: rowsOf(signals.discussions),
+        baseWeight: SIGNAL_WEIGHTS.authoredDiscussion,
+        decayed: true,
+      },
+      {
+        rows: rowsOf(signals.resources),
+        baseWeight: SIGNAL_WEIGHTS.authoredResource,
+        decayed: true,
+      },
+      {
+        rows: signals.upvoted,
+        baseWeight: SIGNAL_WEIGHTS.upvote,
+        decayed: true,
+      },
+      {
+        rows: signals.downvoted,
+        baseWeight: SIGNAL_WEIGHTS.downvote,
+        decayed: true,
+      },
+      {
+        rows: signals.bookmarks.map((row) => ({
+          tags: row.resource.tags,
+          at: row.resource.createdAt,
+        })),
+        baseWeight: SIGNAL_WEIGHTS.bookmark,
+        decayed: true,
+      },
+      {
+        rows: signals.downloads.map((row) => ({
+          tags: row.resource.tags,
+          at: row.resource.createdAt,
+        })),
+        baseWeight: SIGNAL_WEIGHTS.download,
+        decayed: true,
+      },
+      {
+        rows: signals.memberships.map((row) => ({
+          tags: row.workspace.tags,
+          at: row.workspace.createdAt,
+        })),
+        baseWeight: SIGNAL_WEIGHTS.workspace,
+        decayed: true,
+      },
+      {
+        rows: signals.profile
+          ? [{ tags: signals.profile.expertise, at: signals.profile.createdAt }]
+          : [],
+        baseWeight: SIGNAL_WEIGHTS.expertise,
+        decayed: true,
+      },
+    ],
+    now,
+  );
 }

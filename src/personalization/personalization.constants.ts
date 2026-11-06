@@ -1,12 +1,16 @@
 export const AFFINITY_TAG_LIMIT = 50;
 export const AFFINITY_READ_LIMIT = 50;
+export const AFFINITY_CACHE_TTL_MS = 120_000;
 export const HALF_LIFE_DAYS = 30;
 export const RECENCY_FLOOR = 0.25;
 export const TAG_SCORE_WEIGHT = 0.85;
 export const QUALITY_WEIGHT = 0.15;
 export const RELEVANCE_CANDIDATE_WINDOW = 300;
-export const MENTOR_CONTEXT_TAG_LIMIT = 10;
+// How many strong affinity tags seed the SQL tag prefilter.
+export const CANDIDATE_TAG_LIMIT = 20;
 export const TAG_POSITION_FALLOFF = 0.25;
+
+export const AFFINITY_CACHE_PREFIX = 'personalization:affinity:';
 
 export const SIGNAL_WEIGHTS = {
   interest: 1.0,
