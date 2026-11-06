@@ -33,6 +33,7 @@ const USER_SELECT = {
   role: true,
   isEmailVerified: true,
   points: true,
+  suspendedUntil: true,
   createdAt: true,
 } satisfies Prisma.UserSelect;
 
