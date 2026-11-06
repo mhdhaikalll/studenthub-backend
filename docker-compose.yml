@@ -1,0 +1,74 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-studenthub}
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-postgres}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # No persistence: every key the app writes is a cache, counter or queue that
+    # is safe to lose. Add --appendonly yes if queue durability ever matters.
+    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      # Local stack defaults to development so the log mail transport is allowed.
+      # Set NODE_ENV=production (and SMTP_URL) for a real deployment; the mailer
+      # refuses to start without a transport there, by design.
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 3000
+      # Service names resolve on the compose network, not localhost.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-studenthub}?schema=public
+      REDIS_URL: redis://redis:6379
+      # Required. Compose refuses to start without it rather than signing tokens
+      # with a fallback, because a missing secret there is a security incident.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set to at least 16 characters}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      UPLOAD_DIR: /app/upload
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+      # Mailer refuses to log verification links in production, so a transport is
+      # required. Point this at a real SMTP relay, or set NODE_ENV=development to
+      # let the log transport handle it locally.
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-StudentHub <no-reply@studenthub.local>}
+    ports:
+      - '3000:3000'
+    volumes:
+      # Local disk storage: uploads must outlive the container.
+      - uploads:/app/upload
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  uploads:
