@@ -263,6 +263,9 @@ model Discussion {
   @@index([category])
   @@index([courseCode])
   @@index([score])
+  // Every feed orders by createdAt and filters isHidden, so the pair serves the
+  // personalization window and the recent fallback without a sort.
+  @@index([isHidden, createdAt])
 }
 
 model DiscussionComment {
@@ -327,6 +330,9 @@ model Resource {
   @@index([courseCode])
   @@index([fileType])
   @@index([checksumSha256])
+  // Same reason as Discussion: the relevance window and the recent fallback
+  // both read visible rows newest-first.
+  @@index([isHidden, createdAt])
 }
 
 model ResourceBookmark {
@@ -396,6 +402,7 @@ model MentoringProfile {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([level])
+  @@index([createdAt])
 }
 
 model MentoringSlot {
@@ -619,6 +626,7 @@ model Workspace {
 
   @@index([ownerId])
   @@index([visibility])
+  @@index([createdAt])
 }
 
 model WorkspaceMember {
