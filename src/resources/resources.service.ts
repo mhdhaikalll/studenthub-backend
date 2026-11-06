@@ -128,8 +128,8 @@ export class ResourcesService {
   }
 
   async detail(id: string, viewer?: Viewer) {
-    const resource = await this.prisma.resource.findUnique({
-      where: { id },
+    const resource = await this.prisma.resource.findFirst({
+      where: { id, isHidden: false },
       select: CARD_SELECT,
     });
     if (!resource) {
@@ -239,8 +239,8 @@ export class ResourcesService {
   }
 
   async download(id: string, viewer: Viewer) {
-    const resource = await this.prisma.resource.findUnique({
-      where: { id },
+    const resource = await this.prisma.resource.findFirst({
+      where: { id, isHidden: false },
       select: {
         id: true,
         fileKey: true,
@@ -348,7 +348,7 @@ export class ResourcesService {
   }
 
   private buildWhere(query: ListResourcesDto): Prisma.ResourceWhereInput {
-    const where: Prisma.ResourceWhereInput = {};
+    const where: Prisma.ResourceWhereInput = { isHidden: false };
 
     if (query.category) where.category = query.category;
     if (query.courseCode) where.courseCode = query.courseCode;
@@ -374,8 +374,8 @@ export class ResourcesService {
   }
 
   private async requireExists(id: string) {
-    const resource = await this.prisma.resource.findUnique({
-      where: { id },
+    const resource = await this.prisma.resource.findFirst({
+      where: { id, isHidden: false },
       select: { id: true },
     });
     if (!resource) {

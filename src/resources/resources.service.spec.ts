@@ -20,15 +20,22 @@ function build({ entitled = false, points = 5, stored = true } = {}) {
     },
   };
 
+  const resourceRow = {
+    id: 'r1',
+    fileKey: 'resources/2026/x.pdf',
+    fileName: 'notes.pdf',
+    fileType: 'pdf',
+    uploaderId: 'owner',
+  };
+
   const prisma = {
     resource: {
-      findUnique: jest.fn().mockResolvedValue({
-        id: 'r1',
-        fileKey: 'resources/2026/x.pdf',
-        fileName: 'notes.pdf',
-        fileType: 'pdf',
-        uploaderId: 'owner',
-      }),
+      findUnique: jest.fn().mockResolvedValue(resourceRow),
+      findFirst: jest
+        .fn()
+        .mockImplementation(({ where }: { where: { isHidden?: boolean } }) =>
+          Promise.resolve(where.isHidden === false ? resourceRow : null),
+        ),
     },
     resourceDownload: {
       findMany: jest.fn().mockResolvedValue(downloads),
@@ -133,5 +140,25 @@ describe('ResourcesService access flags', () => {
       role: Role.STUDENT,
     });
     expect(resource.viewerHasAccess).toBe(true);
+  });
+});
+
+describe('ResourcesService hidden resources', () => {
+  it('detail queries only visible rows', async () => {
+    const { service, prisma } = build();
+    await service.detail('r1');
+    const [[arg]] = (prisma.resource.findFirst as jest.Mock).mock.calls as [
+      [{ where: { isHidden: boolean } }],
+    ];
+    expect(arg.where.isHidden).toBe(false);
+  });
+
+  it('download 404s once an admin has hidden the resource', async () => {
+    const { service, chargeDownload, prisma } = build();
+    (prisma.resource.findFirst as jest.Mock).mockResolvedValue(null);
+    await expect(
+      service.download('r1', { id: 'student', role: Role.STUDENT }),
+    ).rejects.toThrow('Resource not found');
+    expect(chargeDownload).not.toHaveBeenCalled();
   });
 });
