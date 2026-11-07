@@ -15,6 +15,7 @@ import { DiscussionsModule } from './discussions/discussions.module';
 import { MentoringModule } from './mentoring/mentoring.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PersonalizationModule } from './personalization/personalization.module';
+import { PlannerModule } from './planner/planner.module';
 import { PointsModule } from './points/points.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { redisUrl } from './redis/redis.config';
@@ -57,6 +58,7 @@ import { WorkspacesModule } from './workspaces/workspaces.module';
     ReportsModule,
     ResourcesModule,
     MentoringModule,
+    PlannerModule,
     WorkspacesModule,
   ],
   controllers: [AppController],
