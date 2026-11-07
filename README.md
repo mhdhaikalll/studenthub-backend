@@ -17,6 +17,7 @@ Built with NestJS 11, Prisma 6 and PostgreSQL.
 | `mentoring`       | Mentor discovery, requests, sessions, goals, reviews, badges        |
 | `workspaces`      | Group spaces, roles, real-time chat                                 |
 | `notifications`   | In-app notifications, Socket.IO delivery                            |
+| `planner`         | Personal tasks, deadline reminders, unified task + session agenda   |
 | `personalization` | Shared tag-affinity scorer used by every ranked feed                |
 | `points`          | Balance and append-only ledger                                      |
 | `storage`         | Swappable object storage: local disk or Cloudflare R2               |
