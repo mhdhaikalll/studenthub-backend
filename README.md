@@ -4,7 +4,16 @@ Backend for a student community platform: academic resource sharing, Q&A
 discussions, peer mentoring and collaboration workspaces, with a points economy
 that stops knowledge hoarding.
 
-Built with NestJS 11, Prisma 6 and PostgreSQL.
+Built with NestJS 11, Prisma 6, PostgreSQL 16, Redis 7, BullMQ and Socket.IO.
+
+Part of **StudentHub**, which is four repositories:
+
+| Repository | Role |
+| --- | --- |
+| `studenthub-frontend` | Vue 3 PWA |
+| **`studenthub-backend`** (this one) | NestJS API |
+| `studenthub-chatbot` | FastAPI assistant and digest companion; reads this API with the student's own token |
+| `studenthub-infrastructure` | Docker Compose, nginx, backups, monitoring; builds and runs this image |
 
 ## Modules
 
@@ -21,20 +30,27 @@ Built with NestJS 11, Prisma 6 and PostgreSQL.
 | `personalization` | Shared tag-affinity scorer used by every ranked feed                |
 | `points`          | Balance and append-only ledger                                      |
 | `storage`         | Swappable object storage: local disk or Cloudflare R2               |
-| `admin`           | System health, user roles, content moderation                       |
+| `badges`          | Badge catalogue and counters (mentoring and general achievements)   |
+| `push`            | Web Push subscriptions, BullMQ delivery through the push relay      |
+| `admin`           | System page (probes, host, containers, traffic, backups, build, migrations), user roles, moderation |
 | `reports`         | One report flow for discussions, resources, workspaces, mentoring   |
+| `observability`   | Prometheus metrics (`/metrics` on a separate internal port), build info |
+| `prisma`, `redis` | Shared database and Redis clients                                   |
+
+`push-worker/` is a small Cloudflare Worker (`studenthub-push-relay`) that signs
+and forwards Web Push messages.
 
 ## Requirements
 
-- Node.js 22+
-- PostgreSQL 14+
-- npm
+- Node.js 22+ and npm
+- PostgreSQL 16 and Redis 7 (`docker compose up -d` in this folder starts both)
 
 ## Setup
 
 ```bash
-npm install
+npm ci
 cp .env.example .env      # then fill in the values
+docker compose up -d      # local PostgreSQL + Redis
 ```
 
 Generate the Prisma client and apply migrations:
@@ -75,6 +91,19 @@ ones that matter:
 | `VAPID_PUBLIC_KEY`  | Web Push public key; the frontend's `VITE_VAPID_PUBLIC_KEY` must be the same value            |
 | `VAPID_PRIVATE_KEY` | Web Push signing key. Secret; rotating it orphans every existing subscription                 |
 | `VAPID_SUBJECT`     | `mailto:` or `https://` contact sent to push services. Any VAPID var unset disables push      |
+
+System page and metrics settings (all optional; the System page shows
+"not configured" for anything left unset):
+
+| Variable | Purpose |
+| --- | --- |
+| `METRICS_PORT` | Internal port for `GET /metrics` (Prometheus). Kept off the API port so nginx never exposes it |
+| `PROMETHEUS_URL` | Where the System page reads host, container and traffic data |
+| `CHATBOT_READY_URL` | The assistant's `/readyz`, probed as a dependency |
+| `COMPOSE_PROJECT`, `MONITOR_SERVICES`, `MONITOR_OPTIONAL_SERVICES` | Which containers the System page expects |
+| `HOST_DISK_MOUNTPOINTS` | Disks to report, default `/` |
+| `BACKUP_STATUS_DIR`, `BACKUP_MAX_AGE_HOURS` | Status files written by the backup job, and when a backup counts as stale |
+| `GIT_SHA`, `BUILD_TIME`, `IMAGE_TAG` | Build information, set by the Docker build |
 
 Mail delivery uses a pluggable `MailTransport`. Development logs the message to
 the console; production refuses to start with the logging transport, so a real
@@ -132,6 +161,33 @@ Accepted files are PDF, DOCX, PPTX, CSV and TXT, up to 20 MB. Files are never
 served from a public URL: downloads stream through an authenticated endpoint that
 enforces the point cost. Storage keys are server-generated and never returned.
 
+## Health and metrics
+
+| Endpoint | Who | What |
+| --- | --- | --- |
+| `GET /` | anyone | banner, used by smoke checks |
+| `GET /admin/system-health` | admin | tiered status (`operational` / `degraded` / `outage`) and probes with latency: database, Redis, storage, assistant, mail |
+| `GET /admin/system-infra` | admin | host, containers, API traffic, scrape targets and alerts, read from Prometheus |
+| `GET /admin/system-info` | admin | build, applied / pending / failed migrations, last backup |
+| `GET /metrics` on `METRICS_PORT` | Prometheus only | `http_requests_total`, `http_request_duration_seconds`, `bullmq_jobs`, `studenthub_build_info`, Node.js defaults |
+
+## Docker
+
+```bash
+docker build -t studenthub-backend:local \
+  --build-arg GIT_SHA=$(git rev-parse HEAD) \
+  --build-arg BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+```
+
+A two-stage build on `node:22-bookworm-slim`: compile and generate the Prisma
+client, prune dev dependencies, keep the Prisma CLI for `migrate deploy`. In the
+full stack, `studenthub-infrastructure` runs `backend-migrate`
+(`prisma migrate deploy`) as a one-shot job before the API starts.
+
+Install new packages from Linux (WSL or a `node:22` container), not Windows npm:
+on Windows npm can drop Linux-only optional dependencies from
+`package-lock.json`, which makes `npm ci` fail inside the image.
+
 ## Tests and quality
 
 ```bash
@@ -188,15 +244,20 @@ seeder never deletes rows: it aborts on a unique-constraint collision, so use
 
 ## Database
 
-The schema lives in `prisma/schema.prisma` (31 models) and the initial migration
-is in `prisma/migrations`. Two constraints the schema cannot express still need
-raw SQL: a partial unique index limiting each mentor/mentee pair to one open
-request, and GIN indexes for the tag arrays. Neither is in the migration yet.
+The schema lives in `prisma/schema.prisma` (32 models), with 11 migrations in
+`prisma/migrations`. Two constraints the schema cannot express still need raw
+SQL: a partial unique index limiting each mentor/mentee pair to one open
+request, and GIN indexes for the tag arrays. Neither is in a migration yet.
 
 ```bash
-npm run prisma:migrate     # create and apply a migration
+npm run prisma:migrate     # create and apply a migration (development)
 npm run prisma:generate    # regenerate the client after schema edits
+npx prisma migrate deploy  # apply pending migrations (servers, CI)
 ```
+
+Migrations are append-only, and destructive changes (drop, rename, type change,
+`SET NOT NULL`) ship one release after the code stops using the old shape, so
+the previous version always runs on the new schema.
 
 ## Commit convention
 
@@ -209,6 +270,3 @@ fix: <bug fix>
 debug: <diagnostics or troubleshooting>
 ```
 
-## Planned
-
-The planner module (`11-planner-module.md`) is intentionally out of scope.
