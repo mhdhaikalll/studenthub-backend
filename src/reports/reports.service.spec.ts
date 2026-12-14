@@ -1,3 +1,4 @@
+import type { BadgesService } from '../badges/badges.service';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import {
   Prisma,
@@ -94,7 +95,7 @@ function build({
     create: jest.fn(),
   } as unknown as NotificationsService;
   return {
-    service: new ReportsService(prisma, notifications),
+    service: new ReportsService(prisma, notifications, { evaluateContent: jest.fn() } as unknown as BadgesService),
     reportCreate,
     reportFindFirst,
     discussionUpdate,

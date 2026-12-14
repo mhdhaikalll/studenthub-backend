@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bullmq';
+import { BadgesModule } from '../badges/badges.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PersonalizationModule } from '../personalization/personalization.module';
 import { redisUrl } from '../redis/redis.config';
@@ -28,6 +29,7 @@ const queue = redisUrl()
 
 @Module({
   imports: [
+    BadgesModule,
     NotificationsModule,
     PersonalizationModule,
     ReportsModule,

@@ -46,6 +46,7 @@ import {
   UploadResourceDto,
 } from './dto/resource.dto';
 import { ResourceDto, ResourceListDto } from './dto/resource-response.dto';
+import { ResourceSummaryDto } from './dto/resource-summary.dto';
 import { UPLOAD_LIMITS } from './file-validation';
 import { ResourcesService } from './resources.service';
 
@@ -204,6 +205,21 @@ export class ResourcesController {
     @CurrentUser() user: AuthUser,
   ) {
     await this.resources.unbookmark(id, user.id);
+  }
+
+  @Get(':id/summary')
+  @ApiBearerAuth('bearer')
+  @ApiOperation({
+    summary: 'Get a bounded excerpt of a resource',
+    description:
+      'Authenticated. Returns at most 4000 characters of the text extracted at upload time, plus `truncated` when more text exists. No point charge: this is a summary, not the file, and `fileUrl`/`fileKey` are never returned.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiResponse({ status: 200, type: ResourceSummaryDto })
+  @ApiUnauthorizedError()
+  @ApiNotFoundError()
+  summary(@Param('id', ParseUUIDPipe) id: string) {
+    return this.resources.summary(id);
   }
 
   @Get(':id/download')

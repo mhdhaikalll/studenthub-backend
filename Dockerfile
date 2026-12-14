@@ -38,6 +38,12 @@ RUN chmod +x ./entrypoint.sh \
 USER node
 EXPOSE 3000
 
+# Build metadata shown on the admin System page. Declared last: a new commit
+# changes these, and nothing above should rebuild because of it.
+ARG GIT_SHA=unknown
+ARG BUILD_TIME=
+ENV GIT_SHA=$GIT_SHA BUILD_TIME=$BUILD_TIME
+
 # The banner on / is public, so it proves the HTTP process answers without a token.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

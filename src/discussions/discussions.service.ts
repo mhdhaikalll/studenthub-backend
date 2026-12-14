@@ -13,6 +13,7 @@ import {
   affinityKeys,
   personalizedFeed,
 } from '../personalization/personalized-feed';
+import { BadgesService } from '../badges/badges.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateCommentDto,
@@ -69,6 +70,7 @@ export class DiscussionsService {
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly personalization: PersonalizationService,
+    private readonly badges: BadgesService,
   ) {}
 
   async list(query: ListDiscussionsDto, viewer?: Viewer) {
@@ -186,6 +188,8 @@ export class DiscussionsService {
   async remove(id: string, actor: Viewer) {
     await this.requireOwnDiscussion(id, actor);
     await this.prisma.discussion.delete({ where: { id } });
+    // Its votes went with it, so a badge it earned may no longer hold.
+    await this.badges.evaluateContent(actor.id);
   }
 
   async comments(discussionId: string) {
@@ -288,11 +292,14 @@ export class DiscussionsService {
     if (!discussion) {
       throw new NotFoundException('Discussion not found');
     }
-    return this.prisma.discussion.update({
+    const updated = await this.prisma.discussion.update({
       where: { id },
       data: { isHidden },
-      select: { id: true, isHidden: true },
+      select: { id: true, isHidden: true, authorId: true },
     });
+    // Hidden content stops counting toward badges; unhiding restores it.
+    await this.badges.evaluateContent(updated.authorId);
+    return { id: updated.id, isHidden: updated.isHidden };
   }
 
   // commentCount must keep matching GET /discussions/:id/comments, so it is recomputed.
@@ -327,7 +334,7 @@ export class DiscussionsService {
   }
 
   async vote(discussionId: string, userId: string, value: 1 | -1) {
-    await this.requireVisible(discussionId);
+    const discussion = await this.requireVisible(discussionId);
 
     const { score, removed } = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.discussionVote.findUnique({
@@ -355,13 +362,14 @@ export class DiscussionsService {
 
     // A vote changes affinity, so the cached profile must not outlive it.
     await this.personalization.invalidate(userId);
+    await this.badges.evaluateContent(discussion.authorId);
 
     // Derived from the transaction, so a stale second read cannot disagree with it.
     return { score, viewerVote: removed ? 0 : value };
   }
 
   async unvote(discussionId: string, userId: string) {
-    await this.requireVisible(discussionId);
+    const discussion = await this.requireVisible(discussionId);
 
     const score = await this.prisma.$transaction(async (tx) => {
       await tx.discussionVote.deleteMany({ where: { discussionId, userId } });
@@ -369,6 +377,7 @@ export class DiscussionsService {
     });
 
     await this.personalization.invalidate(userId);
+    await this.badges.evaluateContent(discussion.authorId);
 
     return { score, viewerVote: 0 };
   }

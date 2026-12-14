@@ -10,25 +10,11 @@ import type { AffinityMap } from '../personalization/personalization.types';
 import {
   MAX_EXPERTISE_TAGS,
   MENTOR_WEIGHTS,
+  RATING_PRIOR_MEAN,
+  RATING_PRIOR_WEIGHT,
+  RESPONSE_NEUTRAL,
   RESPONSE_SPEED_HOURS,
 } from './mentoring.constants';
-
-// The largest raw score reachable, used to place matchScore on the same 0..1
-// scale the content feeds report, so a cross-module surface can order them.
-const MENTOR_SCORE_CEILING = (() => {
-  let positional = 0;
-  for (let index = 0; index < MAX_EXPERTISE_TAGS; index += 1) {
-    positional += tagPositionWeight(index);
-  }
-  return (
-    MENTOR_WEIGHTS.expertise * positional +
-    MENTOR_WEIGHTS.course +
-    MENTOR_WEIGHTS.program +
-    MENTOR_WEIGHTS.rating +
-    MENTOR_WEIGHTS.capacity +
-    MENTOR_WEIGHTS.response
-  );
-})();
 
 export interface MentorSignals {
   expertise: string[];
@@ -43,67 +29,107 @@ export interface MentorSignals {
 export interface MentorContext {
   // The same affinity map the content feeds use, so a strong tag outranks a weak one.
   affinity: AffinityMap;
+  // An explicit course the caller asked about.
   courseCode?: string | null;
+  // Courses inferred from the viewer's own activity; only used when no explicit
+  // `courseCode` is given, so a caller's choice always wins.
+  courseCodes?: string[];
   program?: string | null;
 }
 
-// Deterministic weighted sum; no AI dependency.
+export type MentorMatchLevel = 'STRONG' | 'GOOD' | 'FAIR';
+
+// A mentor with no relevant match still scores about 0.23 (neutral rating,
+// response and capacity), so the number is not a percentage. Clients should show
+// this label instead. Thresholds follow the observed spread (median ~0.33,
+// best ~0.49, max ~0.65).
+export function mentorMatchLevel(score: number): MentorMatchLevel {
+  if (score >= 0.5) {
+    return 'STRONG';
+  }
+  return score >= 0.35 ? 'GOOD' : 'FAIR';
+}
+
+const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
+
+// Expertise criterion, 0..1: the position- and affinity-weighted share of the
+// mentor's own tags that the viewer cares about (precision, not tag count), so
+// a specialist is not out-scored by a mentor who simply lists five tags.
+// Position weights the mentor's own ordering; affinity weights the viewer's interest.
+function expertiseCriterion(
+  expertise: string[],
+  affinity: AffinityMap,
+  positionWeight: (index: number) => number,
+): number {
+  const tags = expertise.slice(0, MAX_EXPERTISE_TAGS);
+  let matched = 0;
+  let possible = 0;
+  tags.forEach((tag, index) => {
+    const weight = positionWeight(index);
+    matched += tagAffinity(tag, affinity) * weight;
+    possible += weight;
+  });
+  return possible ? clamp01(matched / possible) : 0;
+}
+
+// Bayesian average on the 1..5 scale, mapped to 0..1. Zero reviews yields the
+// prior (neutral) instead of zero, so new mentors are not buried.
+function ratingCriterion(ratingAvg: number, ratingCount: number): number {
+  const count = Math.max(0, ratingCount);
+  const avg = Math.max(0, Math.min(5, ratingAvg));
+  const bayesian =
+    (count * avg + RATING_PRIOR_WEIGHT * RATING_PRIOR_MEAN) /
+    (count + RATING_PRIOR_WEIGHT);
+  return clamp01(bayesian / 5);
+}
+
+// Weighted Sum Model: score = Σ weight_i × criterion_i, with each criterion
+// normalised to 0..1 and the weights summing to 1, so the result is itself a
+// 0..1 match score. Deterministic; no AI dependency.
 export function scoreMentor(
   mentor: MentorSignals,
   context: MentorContext,
   positionWeight: (index: number) => number = tagPositionWeight,
 ): number {
-  // Position weights the mentor's own ordering of their expertise; the affinity
-  // map weights how much this viewer cares about that tag. Both must be present.
-  let expertise = 0;
-  mentor.expertise.forEach((tag, index) => {
-    expertise +=
-      MENTOR_WEIGHTS.expertise *
-      tagAffinity(tag, context.affinity) *
-      positionWeight(index);
-  });
+  const wantedCourses = (
+    context.courseCode ? [context.courseCode] : (context.courseCodes ?? [])
+  ).map((code) => code.toUpperCase());
 
-  const courseMatch =
-    context.courseCode &&
-    mentor.courseCodes.some(
-      (code) => code.toUpperCase() === context.courseCode!.toUpperCase(),
+  const criteria = {
+    expertise: expertiseCriterion(
+      mentor.expertise,
+      context.affinity,
+      positionWeight,
+    ),
+    course: mentor.courseCodes.some((code) =>
+      wantedCourses.includes(code.toUpperCase()),
     )
-      ? MENTOR_WEIGHTS.course
-      : 0;
+      ? 1
+      : 0,
+    program:
+      context.program &&
+      mentor.program.toLowerCase() === context.program.toLowerCase()
+        ? 1
+        : 0,
+    rating: ratingCriterion(mentor.ratingAvg, mentor.ratingCount),
+    capacity: mentor.freeSlots > 0 ? 1 : 0,
+    response:
+      mentor.responseHours === null
+        ? RESPONSE_NEUTRAL
+        : clamp01(1 - mentor.responseHours / RESPONSE_SPEED_HOURS),
+  };
 
-  const programMatch =
-    context.program &&
-    mentor.program.toLowerCase() === context.program.toLowerCase()
-      ? MENTOR_WEIGHTS.program
-      : 0;
-
-  const rating = mentor.ratingCount
-    ? MENTOR_WEIGHTS.rating * (Math.max(0, Math.min(5, mentor.ratingAvg)) / 5)
-    : 0;
-
-  const capacity = mentor.freeSlots > 0 ? MENTOR_WEIGHTS.capacity : 0;
-
-  const response =
-    mentor.responseHours === null
-      ? MENTOR_WEIGHTS.response * 0.5
-      : MENTOR_WEIGHTS.response *
-        Math.max(0, 1 - mentor.responseHours / RESPONSE_SPEED_HOURS);
-
-  return (
-    Math.round(
-      (expertise + courseMatch + programMatch + rating + capacity + response) *
-        1000,
-    ) / 1000
-  );
+  let score = 0;
+  for (const key of Object.keys(MENTOR_WEIGHTS) as (keyof typeof criteria)[]) {
+    score += MENTOR_WEIGHTS[key] * criteria[key];
+  }
+  return Math.round(clamp01(score) * 1000) / 1000;
 }
 
-// Raw scores are ordering-only; the API reports matchScore on the same 0..1
-// scale as the content feeds so the UI can compare across modules.
-export function mentorMatchScore(raw: number): number {
-  return (
-    Math.round(Math.max(0, Math.min(1, raw / MENTOR_SCORE_CEILING)) * 1000) /
-    1000
-  );
+// The WSM score is already on the shared 0..1 scale the content feeds report;
+// this only bounds it for the API.
+export function mentorMatchScore(score: number): number {
+  return Math.round(clamp01(score) * 1000) / 1000;
 }
 
 export function progressOf(

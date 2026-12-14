@@ -5,6 +5,10 @@ export const HALF_LIFE_DAYS = 30;
 export const RECENCY_FLOOR = 0.25;
 export const TAG_SCORE_WEIGHT = 0.85;
 export const QUALITY_WEIGHT = 0.15;
+// Inside the quality term: engagement is sparse and often zero, so item freshness
+// breaks the ties it leaves and stops old popular rows from crowding the feed.
+export const QUALITY_ENGAGEMENT_SHARE = 0.7;
+export const QUALITY_FRESHNESS_SHARE = 0.3;
 export const RELEVANCE_CANDIDATE_WINDOW = 300;
 // How many strong affinity tags seed the SQL tag prefilter.
 export const CANDIDATE_TAG_LIMIT = 20;

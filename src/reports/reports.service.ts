@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, Report, ReportStatus, ReportTargetType } from '@prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
+import { BadgesService } from '../badges/badges.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   CreateReportDto,
@@ -24,6 +25,7 @@ export class ReportsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
+    private readonly badges: BadgesService,
   ) {}
 
   // The owner is derived from the target row, never supplied by the client.
@@ -81,6 +83,7 @@ export class ReportsService {
         title: 'New report needs review',
         message: `A ${dto.reason.toLowerCase().replace(/_/g, ' ')} report was filed on a ${dto.targetType.toLowerCase()}`,
         referenceId: report.id,
+        url: '/admin/reports',
       });
     }
 
@@ -217,6 +220,15 @@ export class ReportsService {
         },
       });
     });
+
+    // Hidden content no longer counts toward the owner's badges.
+    if (
+      dto.status === 'ACTIONED' &&
+      (report.targetType === ReportTargetType.DISCUSSION ||
+        report.targetType === ReportTargetType.RESOURCE)
+    ) {
+      await this.badges.evaluateContent(report.targetUserId);
+    }
 
     await this.notifications.create({
       userId: report.reporterId,

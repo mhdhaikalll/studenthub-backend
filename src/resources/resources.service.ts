@@ -22,6 +22,7 @@ import {
   affinityKeys,
   personalizedFeed,
 } from '../personalization/personalized-feed';
+import { BadgesService } from '../badges/badges.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TextExtractionService } from './text-extraction.service';
 import { CANDIDATE_SELECT, findDuplicate } from './duplicate-check';
@@ -32,6 +33,9 @@ import {
   UpdateResourceDto,
   UploadResourceDto,
 } from './dto/resource.dto';
+
+// Keep in step with the chatbot's excerpt cap; changing it needs sign-off.
+export const SUMMARY_EXCERPT_CHARS = 4000;
 
 const CARD_SELECT = {
   id: true,
@@ -80,6 +84,7 @@ export class ResourcesService {
     private readonly personalization: PersonalizationService,
     private readonly extraction: TextExtractionService,
     @Inject(StorageDisk) private readonly storage: StorageDisk,
+    private readonly badges: BadgesService,
   ) {}
 
   async list(query: ListResourcesDto, viewer?: Viewer) {
@@ -161,6 +166,26 @@ export class ResourcesService {
     }
     const [projected] = await this.enrich([resource], viewer);
     return projected;
+  }
+
+  // The only reader of extractedText. The excerpt ceiling is deliberate: enough
+  // to summarise a document, not enough to reproduce it, so this cannot stand
+  // in for the paid download and never touches the points ledger.
+  async summary(id: string) {
+    const resource = await this.prisma.resource.findFirst({
+      where: { id, isHidden: false },
+      select: { id: true, title: true, extractedText: true },
+    });
+    if (!resource) {
+      throw new NotFoundException('Resource not found');
+    }
+    const text = resource.extractedText ?? '';
+    return {
+      id: resource.id,
+      title: resource.title,
+      excerpt: text.slice(0, SUMMARY_EXCERPT_CHARS),
+      truncated: text.length > SUMMARY_EXCERPT_CHARS,
+    };
   }
 
   async upload(uploader: Viewer, dto: UploadResourceDto, file?: UploadFile) {
@@ -245,6 +270,8 @@ export class ResourcesService {
     const resource = await this.requireOwn(id, actor);
     await this.prisma.resource.delete({ where: { id } });
     await this.storage.delete(resource.fileKey);
+    // Its downloads went with it, so a badge it earned may no longer hold.
+    await this.badges.evaluateContent(actor.id);
   }
 
   async bookmark(id: string, userId: string) {
@@ -291,9 +318,13 @@ export class ResourcesService {
     }
 
     if (viewer.role !== Role.ADMIN && viewer.id !== resource.uploaderId) {
-      await this.chargeOnce(resource.id, viewer.id);
+      const firstDownload = await this.chargeOnce(resource.id, viewer.id);
       // A download is an affinity signal.
       await this.personalization.invalidate(viewer.id);
+      // Only a first download by this student can move the uploader's badge.
+      if (firstDownload) {
+        await this.badges.evaluateContent(resource.uploaderId);
+      }
     }
 
     return {
@@ -304,18 +335,19 @@ export class ResourcesService {
   }
 
   // The entitlement insert is the idempotency guard, so a double click cannot debit twice.
-  private async chargeOnce(resourceId: string, userId: string) {
+  private async chargeOnce(resourceId: string, userId: string): Promise<boolean> {
     try {
-      await this.prisma.$transaction(async (tx) => {
+      return await this.prisma.$transaction(async (tx) => {
         // ON CONFLICT DO NOTHING: a second insert affects 0 rows and skips the charge.
         const inserted = await tx.resourceDownload.createMany({
           data: [{ resourceId, userId, pointsCharged: DOWNLOAD_COST }],
           skipDuplicates: true,
         });
         if (!inserted.count) {
-          return;
+          return false;
         }
         await this.points.chargeDownload(tx, userId, resourceId);
+        return true;
       });
     } catch (error) {
       if (error instanceof InsufficientPointsError) {

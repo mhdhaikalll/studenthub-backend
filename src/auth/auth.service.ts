@@ -19,7 +19,7 @@ const RESET_TTL_MS = 15 * 60 * 1000;
 
 export type SafeUser = Omit<
   User,
-  'passwordHash' | 'points' | 'tokenVersion' | 'suspendedUntil'
+  'passwordHash' | 'points' | 'tokenVersion' | 'suspendedUntil' | 'deletedAt'
 >;
 
 const SAFE_USER_SELECT = {

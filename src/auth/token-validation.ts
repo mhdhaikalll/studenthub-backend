@@ -17,10 +17,11 @@ export async function validateClaims(
       isEmailVerified: true,
       tokenVersion: true,
       suspendedUntil: true,
+      deletedAt: true,
     },
   });
 
-  if (!user || !user.isEmailVerified) {
+  if (!user || user.deletedAt || !user.isEmailVerified) {
     throw new UnauthorizedException();
   }
   // A moderation lock is a timestamp, not a flag: no job is needed to lift it.

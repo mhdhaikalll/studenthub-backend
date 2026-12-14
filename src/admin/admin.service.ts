@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
@@ -13,6 +14,21 @@ import { MENTORING_QUEUE } from '../mentoring/mentoring.constants';
 import { PrismaService } from '../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import {
+  chatReadiness,
+  grade,
+  mailNote,
+  NOT_CONFIGURED,
+  ProbeOutcome,
+  ProbeSpec,
+  smtpTarget,
+  systemLevel,
+  tcpReachable,
+  timed,
+} from './system/probes';
+import { SystemInfoService } from './system/system-info.service';
+import { SystemInfraService } from './system/system-infra.service';
+import {
+  DeleteMode,
   ListDiscussionsDto,
   ListMentorsDto,
   ListUsersDto,
@@ -20,8 +36,53 @@ import {
   UpdateUserDto,
 } from './dto/admin.dto';
 
-// A dependency that has not answered in this long is reported as down, not awaited.
-const PROBE_TIMEOUT_MS = 2_000;
+// A dependency that has not answered within timeoutMs is reported as down, not
+// awaited; one that answers after slowAfterMs is up but marked slow.
+const PROBES = {
+  database: {
+    key: 'database',
+    label: 'Database',
+    role: 'Primary datastore',
+    tier: 'critical',
+    slowAfterMs: 250,
+    timeoutMs: 2_000,
+  },
+  redis: {
+    key: 'redis',
+    label: 'Redis',
+    role: 'Queue, sockets and rate limits',
+    tier: 'important',
+    slowAfterMs: 100,
+    timeoutMs: 2_000,
+  },
+  storage: {
+    key: 'storage',
+    label: 'Storage',
+    role: 'File storage',
+    tier: 'important',
+    slowAfterMs: 1_000,
+    timeoutMs: 2_000,
+  },
+  // The chatbot's readiness embeds one string, which legitimately takes a few seconds.
+  chat: {
+    key: 'chat',
+    label: 'Assistant',
+    role: 'Chatbot API and vector search',
+    tier: 'important',
+    slowAfterMs: 1_500,
+    timeoutMs: 4_000,
+  },
+  mail: {
+    key: 'mail',
+    label: 'Mail relay',
+    role: 'Verification and reset emails',
+    tier: 'important',
+    slowAfterMs: 1_000,
+    timeoutMs: 2_000,
+  },
+} satisfies Record<string, ProbeSpec>;
+
+const MAIL_PROBE_CACHE_MS = 60_000;
 
 const USER_SELECT = {
   id: true,
@@ -93,32 +154,58 @@ function meta(page: number, limit: number, total: number) {
 
 @Injectable()
 export class AdminService {
+  private readonly logger = new Logger(AdminService.name);
   private lastCpu = process.cpuUsage();
   private lastCpuAt = performance.now();
+  private mailCache: { at: number; value: Promise<ProbeOutcome> } | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     @Inject(StorageDisk) private readonly storage: StorageDisk,
+    private readonly infraService: SystemInfraService,
+    private readonly infoService: SystemInfoService,
     @Optional()
     @InjectQueue(MENTORING_QUEUE)
     private readonly queue?: Queue,
   ) {}
 
   async health() {
-    const [database, redis, storage] = await Promise.all([
-      this.check(() => this.prisma.$queryRaw`SELECT 1`),
+    const [database, redis, storage, chat, mail] = await Promise.all([
+      timed(() => this.prisma.$queryRaw`SELECT 1`, PROBES.database.timeoutMs),
       // Reporting "up" for a dependency that is not installed is a false signal.
       this.redis.configured
-        ? this.check(() => this.redis.ping())
-        : Promise.resolve('not-configured'),
+        ? timed(() => this.redis.ping(), PROBES.redis.timeoutMs)
+        : Promise.resolve(NOT_CONFIGURED),
       // A HEAD for a key that never exists: proves the disk answers without writing.
-      this.check(() => this.storage.exists('health/probe')),
+      timed(
+        () => this.storage.exists('health/probe'),
+        PROBES.storage.timeoutMs,
+      ),
+      this.chatProbe(),
+      this.mailProbe(),
     ]);
+    const probes = [
+      grade(PROBES.database, database),
+      grade(PROBES.redis, redis),
+      grade(PROBES.storage, storage),
+      grade(PROBES.chat, chat),
+      {
+        ...grade(PROBES.mail, mail),
+        note: mailNote(smtpTarget(process.env.SMTP_URL)),
+      },
+    ];
     const memory = process.memoryUsage();
     return {
-      status: database === 'up' ? 'ok' : 'degraded',
-      checks: { database, redis, storage },
+      // Kept for older clients: degraded only when the database fails. `level` is the graded view.
+      status: database.result === 'up' ? 'ok' : 'degraded',
+      level: systemLevel(probes),
+      checks: {
+        database: database.result,
+        redis: redis.result,
+        storage: storage.result,
+      },
+      probes,
       uptimeSeconds: Math.round(process.uptime()),
       nodeVersion: process.version,
       memory: {
@@ -127,6 +214,38 @@ export class AdminService {
       },
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
+  }
+
+  private chatProbe(): Promise<ProbeOutcome> {
+    const url = process.env.CHATBOT_READY_URL?.trim();
+    if (!url) return Promise.resolve(NOT_CONFIGURED);
+    const { timeoutMs } = PROBES.chat;
+    return timed(() => chatReadiness(url, timeoutMs), timeoutMs);
+  }
+
+  // Cached: the relay may be a third-party provider, and admins poll every 20 s.
+  private mailProbe(): Promise<ProbeOutcome> {
+    const target = smtpTarget(process.env.SMTP_URL);
+    if (!target) return Promise.resolve(NOT_CONFIGURED);
+    const now = Date.now();
+    if (this.mailCache && now - this.mailCache.at < MAIL_PROBE_CACHE_MS) {
+      return this.mailCache.value;
+    }
+    const { timeoutMs } = PROBES.mail;
+    const value = timed(
+      () => tcpReachable(target.host, target.port, timeoutMs),
+      timeoutMs,
+    );
+    this.mailCache = { at: now, value };
+    return value;
+  }
+
+  infra() {
+    return this.infraService.snapshot();
+  }
+
+  info() {
+    return this.infoService.info();
   }
 
   // Detailed view: the process itself plus queue depth, which `checks` cannot show.
@@ -180,32 +299,11 @@ export class AdminService {
     });
   }
 
-  // Errors are reduced to a name: a driver message can carry the connection string.
-  // A probe that never settles would make the endpoint hang, so each one is bounded.
-  private async check(probe: () => Promise<unknown>): Promise<string> {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        probe(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const timeout = new Error(`probe exceeded ${PROBE_TIMEOUT_MS}ms`);
-            timeout.name = 'TimeoutError';
-            reject(timeout);
-          }, PROBE_TIMEOUT_MS);
-        }),
-      ]);
-      return 'up';
-    } catch (error) {
-      return (error as { name?: string }).name ?? 'down';
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   async users(query: ListUsersDto) {
     const { page, limit, skip } = paging(query.page, query.limit);
     const where: Prisma.UserWhereInput = {
+      // Soft-deleted accounts are anonymised placeholders, not manageable users.
+      deletedAt: null,
       ...(query.role ? { role: query.role } : {}),
       ...(query.isEmailVerified !== undefined
         ? { isEmailVerified: query.isEmailVerified }
@@ -239,9 +337,9 @@ export class AdminService {
   async updateUser(targetId: string, actorId: string, dto: UpdateUserDto) {
     const target = await this.prisma.user.findUnique({
       where: { id: targetId },
-      select: { id: true, role: true },
+      select: { id: true, role: true, deletedAt: true },
     });
-    if (!target) {
+    if (!target || target.deletedAt) {
       throw new NotFoundException('User not found');
     }
     if (dto.role === 'STUDENT' && target.role === 'ADMIN') {
@@ -268,6 +366,76 @@ export class AdminService {
       },
       select: USER_SELECT,
     });
+  }
+
+  // soft: anonymise + lock, content stays under a "Deleted user" placeholder.
+  // hard: remove the row; the schema's onDelete: Cascade removes the rest.
+  async deleteUser(
+    targetId: string,
+    actorId: string,
+    mode: DeleteMode = 'soft',
+  ) {
+    if (targetId === actorId) {
+      throw new BadRequestException('You cannot delete yourself');
+    }
+    const target = await this.prisma.user.findUnique({
+      where: { id: targetId },
+      select: { id: true, role: true, deletedAt: true },
+    });
+    if (!target) {
+      throw new NotFoundException('User not found');
+    }
+    if (target.role === 'ADMIN') {
+      // Admins are demoted first, which already enforces the last-admin rule.
+      throw new BadRequestException('Demote an admin before deleting them');
+    }
+
+    if (mode === 'hard') {
+      // The cascade removes the Resource rows, so the keys must be read first.
+      const files = await this.prisma.resource.findMany({
+        where: { uploaderId: targetId },
+        select: { fileKey: true },
+      });
+      await this.prisma.user.delete({ where: { id: targetId } });
+      const orphaned = await this.deleteFiles(files.map((f) => f.fileKey));
+      return { id: targetId, mode, deleted: true, orphanedFiles: orphaned };
+    }
+
+    if (target.deletedAt) {
+      throw new BadRequestException('User is already deleted');
+    }
+    // email and studentId are unique, so the placeholders embed the id.
+    await this.prisma.user.update({
+      where: { id: targetId },
+      data: {
+        deletedAt: new Date(),
+        email: `deleted+${targetId}@deleted.invalid`,
+        studentId: `deleted-${targetId}`,
+        fullName: 'Deleted user',
+        passwordHash: null,
+        bio: null,
+        avatarUrl: null,
+        interest: [],
+        isEmailVerified: false,
+        tokenVersion: { increment: 1 },
+      },
+    });
+    return { id: targetId, mode, deleted: true };
+  }
+
+  // The user is already gone, so a storage failure must not fail the request.
+  // Returns the keys that could not be removed so they can be cleaned up by hand.
+  private async deleteFiles(keys: string[]): Promise<string[]> {
+    const results = await Promise.allSettled(
+      keys.map((key) => this.storage.delete(key)),
+    );
+    const failed = keys.filter((_, i) => results[i].status === 'rejected');
+    if (failed.length > 0) {
+      this.logger.error(
+        `Hard delete left ${failed.length} orphaned file(s): ${failed.join(', ')}`,
+      );
+    }
+    return failed;
   }
 
   async discussions(query: ListDiscussionsDto) {

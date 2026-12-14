@@ -116,13 +116,35 @@ describe('scoreTags', () => {
 describe('scoreItem', () => {
   const item = { id: 'i1', tags: ['web-dev'], createdAt: now };
 
+  // A brand-new item has freshness 1, so quality = 0.7 * squash(e) + 0.3.
   it('splits 0.85 tags and 0.15 quality', () => {
-    expect(scoreItem(item, new Map([['web-dev', 1]]), 0)).toBe(0.85);
-    expect(scoreItem(item, new Map(), 9)).toBe(0.135);
+    expect(scoreItem(item, new Map([['web-dev', 1]]), 0, now)).toBe(0.895);
+    // 0.15 * (0.7 * 0.9 + 0.3) = 0.1395
+    expect(scoreItem(item, new Map(), 9, now)).toBeCloseTo(0.1395, 2);
   });
 
   it('ignores negative engagement', () => {
-    expect(scoreItem(item, new Map(), -5)).toBe(0);
+    expect(scoreItem(item, new Map(), -5, now)).toBe(0.045);
+  });
+
+  it('breaks ties between equal-engagement items by freshness', () => {
+    const old = {
+      ...item,
+      createdAt: new Date(now.getTime() - 60 * 86_400_000),
+    };
+    const affinity = new Map([['web-dev', 1]]);
+    expect(scoreItem(item, affinity, 0, now)).toBeGreaterThan(
+      scoreItem(old, affinity, 0, now),
+    );
+  });
+
+  it('never lets freshness decay below the recency floor', () => {
+    const ancient = {
+      ...item,
+      createdAt: new Date(now.getTime() - 3650 * 86_400_000),
+    };
+    // 0.15 * 0.3 * 0.25 = 0.011
+    expect(scoreItem(ancient, new Map(), 0, now)).toBeCloseTo(0.011, 3);
   });
 });
 

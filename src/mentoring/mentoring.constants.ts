@@ -21,58 +21,25 @@ export const REMINDER_1H_MS = 60 * 60 * 1000;
 export const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 export const MENTORING_QUEUE = 'mentoring';
 
+// Weighted Sum Model: every criterion is normalised to 0..1 and the weights sum
+// to 1, so a mentor's score is itself on the shared 0..1 scale.
 export const MENTOR_WEIGHTS = {
-  expertise: 3,
-  course: 2,
-  program: 1,
-  rating: 1,
-  capacity: 0.5,
-  response: 1,
+  expertise: 0.35,
+  course: 0.25,
+  program: 0.12,
+  rating: 0.12,
+  capacity: 0.05,
+  response: 0.11,
 } as const;
 
 export const RESPONSE_SPEED_HOURS = 72;
 
-export const BADGE_CATALOGUE = [
-  {
-    code: 'MENTOR_FIRST_MENTEE',
-    audience: 'MENTOR',
-    label: 'First mentee',
-    description: 'Accepted a first mentoring request',
-  },
-  {
-    code: 'MENTOR_TEN_SESSIONS',
-    audience: 'MENTOR',
-    label: 'Ten sessions',
-    description: 'Held ten completed mentoring sessions',
-  },
-  {
-    code: 'MENTOR_FIVE_COMPLETED',
-    audience: 'MENTOR',
-    label: 'Five programs',
-    description: 'Completed five mentoring programs',
-  },
-  {
-    code: 'MENTOR_TOP_RATED',
-    audience: 'MENTOR',
-    label: 'Top rated',
-    description: 'Rated 4.5 or higher by at least three mentees',
-  },
-  {
-    code: 'MENTEE_GOAL_ACHIEVED',
-    audience: 'MENTEE',
-    label: 'Goal achieved',
-    description: 'Achieved a mentoring goal',
-  },
-  {
-    code: 'MENTEE_CONSISTENT_LEARNER',
-    audience: 'MENTEE',
-    label: 'Consistent learner',
-    description: 'Completed five mentoring sessions',
-  },
-  {
-    code: 'MENTEE_FIRST_PROGRAM',
-    audience: 'MENTEE',
-    label: 'First program',
-    description: 'Completed a mentoring program',
-  },
-] as const;
+// Bayesian rating: a mentor with few reviews is pulled toward the prior, so one
+// 5-star review cannot match a long record, and "no reviews" is neutral (0.7)
+// rather than zero. `RATING_PRIOR_WEIGHT` is the number of virtual reviews.
+export const RATING_PRIOR_MEAN = 3.5;
+export const RATING_PRIOR_WEIGHT = 5;
+// Unknown response time is neutral rather than penalised.
+export const RESPONSE_NEUTRAL = 0.5;
+
+// The badge catalogue moved to src/badges/badges.catalogue.ts (2026-12-09).

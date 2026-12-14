@@ -1,6 +1,8 @@
 import { normalizeTag } from '../common/tags';
 import {
   HALF_LIFE_DAYS,
+  QUALITY_ENGAGEMENT_SHARE,
+  QUALITY_FRESHNESS_SHARE,
   QUALITY_WEIGHT,
   RECENCY_FLOOR,
   TAG_POSITION_FALLOFF,
@@ -117,9 +119,16 @@ export function scoreItem(
   item: ScorableItem,
   affinity: AffinityMap,
   engagement: number,
+  now = new Date(),
 ): number {
   const tagScore = scoreTags(item.tags, affinity);
-  const quality = squash(Math.max(0, engagement));
+  const ageDays = Math.max(
+    0,
+    (now.getTime() - item.createdAt.getTime()) / 86_400_000,
+  );
+  const quality =
+    QUALITY_ENGAGEMENT_SHARE * squash(Math.max(0, engagement)) +
+    QUALITY_FRESHNESS_SHARE * decayFactor(ageDays);
   return (
     Math.round(
       (TAG_SCORE_WEIGHT * tagScore + QUALITY_WEIGHT * quality) * 1000,
@@ -143,11 +152,12 @@ export function rankItems<T extends ScorableItem>(
   items: T[],
   affinity: AffinityMap,
   engagement: (item: T) => number,
+  now = new Date(),
 ): RankedItem<T>[] {
   return items
     .map((item) => ({
       item,
-      score: scoreItem(item, affinity, engagement(item)),
+      score: scoreItem(item, affinity, engagement(item), now),
     }))
     .sort(compareRanked);
 }

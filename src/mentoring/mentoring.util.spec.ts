@@ -2,11 +2,13 @@ import {
   badgeCodesFor,
   canRespond,
   canWithdraw,
+  mentorMatchLevel,
   mentorMatchScore,
   progressOf,
   scoreMentor,
 } from './mentoring.util';
 import { tagPositionWeight } from '../personalization/personalization.util';
+import { MENTOR_WEIGHTS } from './mentoring.constants';
 
 const affinity = (entries: [string, number][]) => new Map(entries);
 
@@ -98,12 +100,113 @@ describe('scoreMentor', () => {
   });
 });
 
+describe('scoreMentor weighted sum model', () => {
+  const base = {
+    expertise: ['web-dev', 'devops', 'ui', 'db', 'cloud'],
+    courseCodes: ['CSC584'],
+    program: 'CS230',
+    ratingAvg: 5,
+    ratingCount: 100,
+    freeSlots: 1,
+    responseHours: 0,
+  };
+
+  it('has weights that sum to 1', () => {
+    const total = Object.values(MENTOR_WEIGHTS).reduce((a, b) => a + b, 0);
+    expect(total).toBeCloseTo(1, 10);
+  });
+
+  it('reaches 1 only for a perfect match and stays within 0..1', () => {
+    const perfect = scoreMentor(
+      { ...base, ratingAvg: 5, ratingCount: 100000 },
+      {
+        affinity: affinity(base.expertise.map((tag) => [tag, 1])),
+        courseCode: 'CSC584',
+        program: 'CS230',
+      },
+    );
+    expect(perfect).toBeGreaterThan(0.99);
+    expect(perfect).toBeLessThanOrEqual(1);
+    expect(
+      scoreMentor(
+        { ...base, courseCodes: [], freeSlots: 0, responseHours: 500 },
+        { affinity: affinity([]) },
+      ),
+    ).toBeGreaterThanOrEqual(0);
+  });
+
+  it('does not reward listing more tags over being a specialist', () => {
+    const viewer = affinity([['web-dev', 1]]);
+    const specialist = scoreMentor(
+      { ...base, expertise: ['web-dev'] },
+      { affinity: viewer },
+    );
+    const generalist = scoreMentor(base, { affinity: viewer });
+    expect(specialist).toBeGreaterThan(generalist);
+  });
+
+  it('shrinks a thin rating record toward the prior', () => {
+    const empty = { affinity: affinity([]) };
+    const one = scoreMentor({ ...base, ratingCount: 1 }, empty);
+    const many = scoreMentor({ ...base, ratingCount: 100 }, empty);
+    expect(many).toBeGreaterThan(one);
+  });
+
+  it('treats no reviews as neutral, not as the worst rating', () => {
+    const empty = { affinity: affinity([]) };
+    const none = scoreMentor({ ...base, ratingCount: 0, ratingAvg: 0 }, empty);
+    const poor = scoreMentor({ ...base, ratingCount: 50, ratingAvg: 1 }, empty);
+    expect(none).toBeGreaterThan(poor);
+  });
+});
+
+describe('scoreMentor course matching', () => {
+  const mentor = {
+    expertise: [],
+    courseCodes: ['CSC584'],
+    program: 'CS230',
+    ratingAvg: 0,
+    ratingCount: 0,
+    freeSlots: 1,
+    responseHours: null,
+  };
+  const empty = affinity([]);
+
+  it('credits an inferred course the viewer works in', () => {
+    const none = scoreMentor(mentor, { affinity: empty });
+    const inferred = scoreMentor(mentor, {
+      affinity: empty,
+      courseCodes: ['csc584', 'mat133'],
+    });
+    expect(inferred).toBeGreaterThan(none);
+  });
+
+  it('lets an explicit course override the inferred ones', () => {
+    const explicitOther = scoreMentor(mentor, {
+      affinity: empty,
+      courseCode: 'MAT133',
+      courseCodes: ['CSC584'],
+    });
+    expect(explicitOther).toBe(scoreMentor(mentor, { affinity: empty }));
+  });
+});
+
+describe('mentorMatchLevel', () => {
+  it('labels scores by the observed spread', () => {
+    expect(mentorMatchLevel(0.65)).toBe('STRONG');
+    expect(mentorMatchLevel(0.5)).toBe('STRONG');
+    expect(mentorMatchLevel(0.4)).toBe('GOOD');
+    expect(mentorMatchLevel(0.35)).toBe('GOOD');
+    expect(mentorMatchLevel(0.23)).toBe('FAIR');
+  });
+});
+
 describe('mentorMatchScore', () => {
-  it('reports a bounded 0..1 score', () => {
+  it('bounds a score to 0..1', () => {
     expect(mentorMatchScore(0)).toBe(0);
-    expect(mentorMatchScore(1)).toBeGreaterThan(0);
-    expect(mentorMatchScore(1)).toBeLessThan(1);
+    expect(mentorMatchScore(0.4567)).toBe(0.457);
     expect(mentorMatchScore(1000)).toBe(1);
+    expect(mentorMatchScore(-1)).toBe(0);
   });
 });
 

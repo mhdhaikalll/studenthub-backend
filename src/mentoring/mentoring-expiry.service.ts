@@ -74,38 +74,63 @@ export class MentoringExpiryService implements OnModuleInit {
       take: 100,
     });
 
-    let count = 0;
+    const claimed = await this.claimExpired(stale);
+    await this.notifyExpired(claimed);
+    return claimed.length;
+  }
+
+  // The claim is the lock, so it stays serial; the work after it is batchable.
+  private async claimExpired<T extends { id: string }>(
+    stale: T[],
+  ): Promise<T[]> {
+    const claimed: T[] = [];
     for (const session of stale) {
-      const claimed = await this.prisma.mentoringSession.updateMany({
+      const result = await this.prisma.mentoringSession.updateMany({
         where: { id: session.id, status: MentoringSessionStatus.PROPOSED },
         data: { status: MentoringSessionStatus.EXPIRED },
       });
-      if (!claimed.count) {
+      if (!result.count) {
         continue;
       }
-      count += 1;
-
-      await this.prisma.mentoringSessionEvent.create({
-        data: {
-          sessionId: session.id,
-          workspaceId: session.workspaceId,
-          actorId: null,
-          type: MentoringSessionEventType.EXPIRED,
-          fromScheduledAt: session.scheduledAt,
-        },
-      });
-
-      for (const userId of [session.mentorId, session.menteeId]) {
-        await this.notifications.create({
-          userId,
-          type: NotificationType.MENTORING_SESSION,
-          title: 'Session proposal expired',
-          message: 'A proposed session passed without confirmation',
-          referenceId: session.id,
-        });
-      }
+      claimed.push(session);
     }
-    return count;
+    return claimed;
+  }
+
+  private async notifyExpired(
+    claimed: {
+      id: string;
+      scheduledAt: Date;
+      workspaceId: string;
+      mentorId: string;
+      menteeId: string;
+    }[],
+  ) {
+    await Promise.allSettled(
+      claimed.map(async (session) => {
+        await this.prisma.mentoringSessionEvent.create({
+          data: {
+            sessionId: session.id,
+            workspaceId: session.workspaceId,
+            actorId: null,
+            type: MentoringSessionEventType.EXPIRED,
+            fromScheduledAt: session.scheduledAt,
+          },
+        });
+
+        await Promise.allSettled(
+          [session.mentorId, session.menteeId].map((userId) =>
+            this.notifications.create({
+              userId,
+              type: NotificationType.MENTORING_SESSION,
+              title: 'Session proposal expired',
+              message: 'A proposed session passed without confirmation',
+              referenceId: session.id,
+            }),
+          ),
+        );
+      }),
+    );
   }
 
   // The marker is claimed before notifying, so a double sweep cannot double-send.
@@ -134,41 +159,60 @@ export class MentoringExpiryService implements OnModuleInit {
       take: 100,
     });
 
-    let count = 0;
-    for (const session of candidates) {
-      if (endOf(session.scheduledAt, session.durationMinutes) <= now) {
-        continue;
-      }
+    const nowed = candidates.filter(
+      (session) => endOf(session.scheduledAt, session.durationMinutes) > now,
+    );
+    const claimed = await this.claimReminders(nowed, now, marker);
+    await Promise.allSettled(
+      claimed.map(async (session) => {
+        await this.prisma.mentoringSessionEvent.create({
+          data: {
+            sessionId: session.id,
+            workspaceId: session.workspaceId,
+            actorId: null,
+            type: MentoringSessionEventType.REMINDER_SENT,
+            reason: `${hours}h reminder`,
+          },
+        });
 
-      const claimed = await this.prisma.mentoringSession.updateMany({
+        await Promise.allSettled(
+          [session.mentorId, session.menteeId].map((userId) =>
+            this.notifications.create({
+              userId,
+              type: NotificationType.MENTORING_SESSION,
+              title: `Session in ${hours} hour${hours === 1 ? '' : 's'}`,
+              message: `"${session.title}" is coming up`,
+              referenceId: session.id,
+            }),
+          ),
+        );
+      }),
+    );
+    return claimed.length;
+  }
+
+  // Serial on purpose: the `marker: null` predicate is the idempotency lock.
+  private async claimReminders<
+    T extends {
+      id: string;
+      scheduledAt: Date;
+      durationMinutes: number;
+    },
+  >(
+    candidates: T[],
+    now: Date,
+    marker: 'reminded24At' | 'reminded1hAt',
+  ): Promise<T[]> {
+    const claimed: T[] = [];
+    for (const session of candidates) {
+      const result = await this.prisma.mentoringSession.updateMany({
         where: { id: session.id, [marker]: null },
         data: { [marker]: now },
       });
-      if (!claimed.count) {
-        continue;
-      }
-      count += 1;
-
-      await this.prisma.mentoringSessionEvent.create({
-        data: {
-          sessionId: session.id,
-          workspaceId: session.workspaceId,
-          actorId: null,
-          type: MentoringSessionEventType.REMINDER_SENT,
-          reason: `${hours}h reminder`,
-        },
-      });
-
-      for (const userId of [session.mentorId, session.menteeId]) {
-        await this.notifications.create({
-          userId,
-          type: NotificationType.MENTORING_SESSION,
-          title: `Session in ${hours} hour${hours === 1 ? '' : 's'}`,
-          message: `"${session.title}" is coming up`,
-          referenceId: session.id,
-        });
+      if (result.count) {
+        claimed.push(session);
       }
     }
-    return count;
+    return claimed;
   }
 }

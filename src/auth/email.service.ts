@@ -28,6 +28,21 @@ export class EmailService {
     );
   }
 
+  // Used by the notification fan-out for types that require the user to act.
+  // The caller owns the allowlist decision; this only formats and sends.
+  sendNotification(
+    email: string,
+    title: string,
+    message: string,
+    path = '/notifications',
+  ): Promise<void> {
+    return this.deliver(
+      email,
+      title,
+      `${message}\n\nOpen StudentHub: ${APP_URL()}${path}`,
+    );
+  }
+
   private deliver(email: string, subject: string, body: string): Promise<void> {
     // Mailer already retries transient failures; this only stops one from escaping
     // into a request that has already committed.

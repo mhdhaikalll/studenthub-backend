@@ -1,19 +1,36 @@
 import { NotFoundException } from '@nestjs/common';
 import { NotificationType } from '@prisma/client';
+import { EmailService } from '../auth/email.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PushService } from '../push/push.service';
 import { NotificationsGateway } from './notifications.gateway';
 import { NotificationsService } from './notifications.service';
 
 function build(create = jest.fn().mockResolvedValue({ id: 'n1' })) {
   const emitToUser = jest.fn();
   const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+  const userFindUnique = jest.fn().mockResolvedValue({ email: 'u1@x.my' });
+  const sendNotification = jest.fn().mockResolvedValue(undefined);
+  const pushSend = jest.fn().mockResolvedValue(undefined);
   const prisma = {
     notification: { create, updateMany },
+    user: { findUnique: userFindUnique },
   } as unknown as PrismaService;
-  const service = new NotificationsService(prisma, {
+  const service = new NotificationsService(
+    prisma,
+    { emitToUser } as unknown as NotificationsGateway,
+    { sendNotification } as unknown as EmailService,
+    { send: pushSend } as unknown as PushService,
+  );
+  return {
+    service,
+    create,
     emitToUser,
-  } as unknown as NotificationsGateway);
-  return { service, create, emitToUser, updateMany };
+    updateMany,
+    userFindUnique,
+    sendNotification,
+    pushSend,
+  };
 }
 
 describe('NotificationsService.create', () => {
@@ -40,6 +57,92 @@ describe('NotificationsService.create', () => {
         message: 'm',
       }),
     ).resolves.toBeNull();
+  });
+
+  it('emails an allowlisted type', async () => {
+    const { service, sendNotification, userFindUnique } = build();
+    await service.create({
+      userId: 'u1',
+      type: NotificationType.WORKSPACE_INVITATION,
+      title: 'Invite',
+      message: 'You were invited',
+    });
+    expect(userFindUnique).toHaveBeenCalledWith({
+      where: { id: 'u1' },
+      select: { email: true },
+    });
+    expect(sendNotification).toHaveBeenCalledWith(
+      'u1@x.my',
+      'Invite',
+      'You were invited',
+    );
+  });
+
+  it('sends no email for an in-app-only type', async () => {
+    const { service, sendNotification, userFindUnique } = build();
+    await service.create({
+      userId: 'u1',
+      type: NotificationType.DISCUSSION_COMMENT,
+      title: 't',
+      message: 'm',
+    });
+    expect(userFindUnique).not.toHaveBeenCalled();
+    expect(sendNotification).not.toHaveBeenCalled();
+  });
+
+  it('does not reject when the email provider fails', async () => {
+    const { service, sendNotification } = build();
+    sendNotification.mockRejectedValue(new Error('smtp down'));
+    await expect(
+      service.create({
+        userId: 'u1',
+        type: NotificationType.REPORT,
+        title: 't',
+        message: 'm',
+      }),
+    ).resolves.toEqual({ id: 'n1' });
+  });
+  it('pushes the deep link and the row id to the user’s devices', async () => {
+    const { service, pushSend } = build();
+    await service.create({
+      userId: 'u1',
+      type: NotificationType.DISCUSSION_COMMENT,
+      title: 'New comment',
+      message: 'Someone replied',
+      referenceId: 'd1',
+    });
+    expect(pushSend).toHaveBeenCalledWith({
+      userId: 'u1',
+      title: 'New comment',
+      body: 'Someone replied',
+      tag: NotificationType.DISCUSSION_COMMENT,
+      url: '/discussions/d1',
+      notificationId: 'n1',
+    });
+  });
+
+  it('lets the producer choose the url, and never stores it', async () => {
+    const { service, create, pushSend } = build();
+    await service.create({
+      userId: 'admin',
+      type: NotificationType.REPORT,
+      title: 'New report needs review',
+      message: 'm',
+      referenceId: 'r1',
+      url: '/admin/reports',
+    });
+    expect(create).toHaveBeenCalledWith({
+      data: {
+        userId: 'admin',
+        type: NotificationType.REPORT,
+        title: 'New report needs review',
+        message: 'm',
+        referenceId: 'r1',
+      },
+    });
+    expect(pushSend).toHaveBeenCalledWith(
+      expect.objectContaining({ url: '/admin/reports' }),
+    );
   });
 });
 

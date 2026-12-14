@@ -55,6 +55,17 @@ export class UpdateUserDto {
   isEmailVerified?: boolean;
 }
 
+export const DELETE_MODES = ['soft', 'hard'] as const;
+export type DeleteMode = (typeof DELETE_MODES)[number];
+
+export class DeleteUserDto {
+  // soft: anonymise and lock the account, keep its content.
+  // hard: remove the row and everything that cascades from it.
+  @IsOptional()
+  @IsIn(DELETE_MODES)
+  mode?: DeleteMode;
+}
+
 export class ListDiscussionsDto {
   @IsOptional()
   @IsString()

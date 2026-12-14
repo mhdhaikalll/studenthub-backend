@@ -1,6 +1,10 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { NotificationType } from '@prisma/client';
+import { EmailService } from '../auth/email.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { pushUrlFor } from '../push/push-url';
+import { PushService } from '../push/push.service';
+import { shouldEmail } from './notification-email.policy';
 import { NotificationsGateway } from './notifications.gateway';
 
 export interface CreateNotification {
@@ -9,6 +13,12 @@ export interface CreateNotification {
   title: string;
   message: string;
   referenceId?: string;
+  /**
+   * Where a tap on the system notification lands. Push-only, never stored;
+   * defaults to `pushUrlFor(type, referenceId)`. Set it when the type alone
+   * cannot tell (REPORT: admins get the queue, the reporter gets nothing).
+   */
+  url?: string;
 }
 
 @Injectable()
@@ -18,15 +28,32 @@ export class NotificationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: NotificationsGateway,
+    private readonly email: EmailService,
+    private readonly push: PushService,
   ) {}
 
   // Fan-out must never fail the action that triggered it.
   async create(input: CreateNotification) {
+    // `url` is not a column: passing it to Prisma would fail the whole create.
+    const { url, ...row } = input;
     try {
       const notification = await this.prisma.notification.create({
-        data: input,
+        data: row,
       });
       this.gateway.emitToUser(input.userId, notification);
+      if (shouldEmail(input.type)) {
+        void this.emailFor(input).catch(() => undefined);
+      }
+      void this.push
+        .send({
+          userId: input.userId,
+          title: input.title,
+          body: input.message,
+          tag: input.type,
+          url: url ?? pushUrlFor(input.type, input.referenceId),
+          notificationId: notification.id,
+        })
+        .catch(() => undefined);
       return notification;
     } catch (error) {
       this.logger.error(
@@ -35,6 +62,19 @@ export class NotificationsService {
       );
       return null;
     }
+  }
+
+  // The email address is only looked up for allowlisted types, so the common
+  // in-app-only path pays no extra query. Fire-and-forget by design.
+  private async emailFor(input: CreateNotification): Promise<void> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: input.userId },
+      select: { email: true },
+    });
+    if (!user) {
+      return;
+    }
+    await this.email.sendNotification(user.email, input.title, input.message);
   }
 
   async list(userId: string, page = 1, limit = 20, unreadOnly = false) {

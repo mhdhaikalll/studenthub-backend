@@ -1,0 +1,15 @@
+name = "studenthub-push-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# VAPID keys are per-deployment. Generate once with:
+#   npx web-push generate-vapid-keys
+# The public key is also needed by the PWA to call pushManager.subscribe(),
+# so it is a var rather than a secret.
+[vars]
+VAPID_PUBLIC_KEY = ""
+VAPID_SUBJECT = "mailto:admin@studenthub.local"
+
+# Secrets — set with `wrangler secret put <NAME>`; never commit values:
+#   PUSH_SECRET         shared with the backend's PUSH_SECRET (HMAC key)
+#   VAPID_PRIVATE_KEY   the base64url private key (the `d` of the ES256 JWK)

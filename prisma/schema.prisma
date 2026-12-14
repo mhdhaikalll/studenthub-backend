@@ -67,9 +67,17 @@ enum MentoringReviewKind {
   COMPLETION
 }
 
+// Only mentoring badges have an audience; other categories leave it null.
 enum MentoringBadgeAudience {
   MENTOR
   MENTEE
+}
+
+// Which part of StudentHub a badge belongs to (see src/badges/badges.catalogue.ts).
+enum BadgeCategory {
+  MENTORING
+  DISCUSSIONS
+  RESOURCES
 }
 
 enum WorkspaceVisibility {
@@ -128,6 +136,8 @@ enum NotificationType {
   DIRECT_MESSAGE
   PLANNER_REMINDER
   SYSTEM
+  // A non-mentoring badge was earned (mentoring keeps MENTORING_BADGE).
+  BADGE
 }
 
 enum ReportTargetType {
@@ -172,6 +182,9 @@ model User {
   // Set by an admin resolving a report as ACTIONED; auth rejects the account
   // while this is in the future (see token-validation.ts).
   suspendedUntil  DateTime?
+  // Set by an admin soft delete: the row is anonymised and can no longer sign
+  // in, but its content stays attached to a "Deleted user" placeholder.
+  deletedAt       DateTime?
   // Bumped on password reset, role change and account deletion, so tokens
   // issued before the change stop validating (see token-validation.ts).
   tokenVersion    Int       @default(0)
@@ -199,7 +212,7 @@ model User {
   mentoringSessionEvents    MentoringSessionEvent[]
   mentoringReviewsWritten   MentoringReview[]          @relation("ReviewAuthor")
   mentoringReviewsReceived  MentoringReview[]          @relation("ReviewTarget")
-  mentoringBadges           MentoringBadge[]
+  badges                    Badge[]
   reportsFiled              Report[]                   @relation("ReportFiled")
   reportsAgainst            Report[]                   @relation("ReportAgainst")
   reportsReviewed           Report[]                   @relation("ReportReviewed")
@@ -213,6 +226,7 @@ model User {
   directMessages            DirectMessage[]
   plannerTasks              PlannerTask[]
   notifications             Notification[]
+  pushSubscriptions         PushSubscription[]
 
   @@index([email])
 }
@@ -564,14 +578,21 @@ model MentoringReview {
   @@index([targetId])
 }
 
-model MentoringBadge {
-  id          String                 @id @default(uuid())
+// Was MentoringBadge until 20261209120000_general_badges (renamed in place, rows
+// kept). One row per (user, badge code) ever earned. Mentoring badges are
+// permanent; DISCUSSIONS and RESOURCES badges set revokedAt when the content
+// that earned them no longer qualifies (votes withdrawn, content hidden or
+// deleted) and clear it if it qualifies again, so a badge is never notified twice.
+model Badge {
+  id          String                  @id @default(uuid())
   userId      String
   code        String
-  audience    MentoringBadgeAudience
+  category    BadgeCategory
+  audience    MentoringBadgeAudience?
   label       String
   description String
-  awardedAt   DateTime               @default(now())
+  awardedAt   DateTime                @default(now())
+  revokedAt   DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -748,6 +769,24 @@ model Notification {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead])
+}
+
+// One row per browser/device subscription. The endpoint is unique globally: a
+// device that switches account re-registers the same endpoint against the new
+// user, so the upsert target is the endpoint, not (userId, endpoint).
+model PushSubscription {
+  id        String   @id @default(uuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 // ---------------- Trust and safety ----------------

@@ -17,11 +17,23 @@ services:
 
   redis:
     image: redis:7-alpine
-    # No persistence: every key the app writes is a cache, counter or queue that
-    # is safe to lose. Add --appendonly yes if queue durability ever matters.
-    command: ['redis-server', '--save', '', '--appendonly', 'no']
+    # Durable: Redis holds BullMQ mentoring jobs and, when the chatbot shares this
+    # instance (DB 1), encrypted companion/watch opt-ins. Losing them on a restart
+    # silently drops queued expiries and opts every student out. AOF fsyncs once a
+    # second; noeviction is required by BullMQ and keeps opt-ins from being evicted.
+    command:
+      [
+        'redis-server',
+        '--appendonly', 'yes',
+        '--appendfsync', 'everysec',
+        '--save', '',
+        '--maxmemory', '256mb',
+        '--maxmemory-policy', 'noeviction',
+      ]
     ports:
       - '6379:6379'
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
@@ -41,6 +53,8 @@ services:
       # refuses to start without a transport there, by design.
       NODE_ENV: ${NODE_ENV:-development}
       PORT: 3000
+      # Trust the private hops in front of the API so req.ip is the real client.
+      TRUST_PROXY: ${TRUST_PROXY:-loopback, uniquelocal}
       # Service names resolve on the compose network, not localhost.
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-studenthub}?schema=public
       REDIS_URL: redis://redis:6379
@@ -62,6 +76,13 @@ services:
       # let the log transport handle it locally.
       SMTP_URL: ${SMTP_URL:-}
       MAIL_FROM: ${MAIL_FROM:-StudentHub <no-reply@studenthub.local>}
+      # Web Push, sent from the API through the BullMQ `push` queue. Leaving any
+      # VAPID variable unset disables push; the stack still boots. Generate once
+      # with `npx web-push generate-vapid-keys` and never rotate casually: a new
+      # pair silently orphans every existing browser subscription.
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
     ports:
       - '3000:3000'
     volumes:
@@ -71,4 +92,5 @@ services:
 
 volumes:
   postgres-data:
+  redis-data:
   uploads:

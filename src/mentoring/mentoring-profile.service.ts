@@ -26,7 +26,11 @@ import {
   todayKey,
   weekdayOf,
 } from './mentoring.time';
-import { mentorMatchScore, scoreMentor } from './mentoring.util';
+import {
+  mentorMatchLevel,
+  mentorMatchScore,
+  scoreMentor,
+} from './mentoring.util';
 import {
   CreateProfileDto,
   DiscoverMentorsDto,
@@ -39,6 +43,11 @@ const SLOT_SELECT = {
   startTime: true,
   endTime: true,
 } satisfies Prisma.MentoringSlotSelect;
+
+// Activity rows sampled per source, and courses kept, when inferring a viewer's
+// courses (the platform has no enrolment table).
+const INFERRED_COURSE_SAMPLE = 20;
+const INFERRED_COURSE_LIMIT = 3;
 
 const PROFILE_INCLUDE = {
   user: {
@@ -304,6 +313,9 @@ export class MentoringProfileService {
           page,
           limit,
           courseCode: query.course,
+          courseCodes: query.course
+            ? []
+            : await this.viewerCourseCodes(viewerId),
           program: query.program,
         });
       }
@@ -387,13 +399,14 @@ export class MentoringProfileService {
     courseCode?: string,
     topic?: string,
   ) {
-    const [affinity, viewer, exclusions] = await Promise.all([
+    const [affinity, viewer, exclusions, viewerCourses] = await Promise.all([
       this.personalization.affinityFor(viewerId),
       this.prisma.user.findUnique({
         where: { id: viewerId },
         select: { program: true },
       }),
       this.excludedMentorIds(viewerId),
+      courseCode ? Promise.resolve([]) : this.viewerCourseCodes(viewerId),
     ]);
 
     // `topic` is free text from the caller, so it adds ad-hoc weight on top of
@@ -438,6 +451,7 @@ export class MentoringProfileService {
       scoreMentor(this.signals(row, freeSlots.get(row.userId) ?? 0), {
         affinity: context,
         courseCode,
+        courseCodes: viewerCourses,
         program: viewer?.program,
       }),
     )
@@ -455,10 +469,11 @@ export class MentoringProfileService {
       page: number;
       limit: number;
       courseCode?: string | null;
+      courseCodes?: string[];
       program?: string | null;
     },
   ) {
-    const { page, limit, courseCode, program } = options;
+    const { page, limit, courseCode, courseCodes, program } = options;
     const tags = affinityKeys(affinity, CANDIDATE_TAG_LIMIT);
 
     const [total, rows] = await Promise.all([
@@ -476,6 +491,7 @@ export class MentoringProfileService {
       scoreMentor(this.signals(row, freeSlots.get(row.userId) ?? 0), {
         affinity,
         courseCode,
+        courseCodes,
         program,
       }),
     );
@@ -494,6 +510,56 @@ export class MentoringProfileService {
         truncated: total > rows.length,
       },
     };
+  }
+
+  // The viewer's courses, inferred from what they author, bookmark or join: the
+  // most frequent codes win. An explicit `courseCode` from the caller always
+  // takes precedence over this.
+  private async viewerCourseCodes(userId: string): Promise<string[]> {
+    const take = INFERRED_COURSE_SAMPLE;
+    const [discussions, resources, bookmarks, memberships] = await Promise.all([
+      this.prisma.discussion.findMany({
+        where: { authorId: userId, isHidden: false, courseCode: { not: null } },
+        select: { courseCode: true },
+        orderBy: { createdAt: 'desc' },
+        take,
+      }),
+      this.prisma.resource.findMany({
+        where: { uploaderId: userId, courseCode: { not: null } },
+        select: { courseCode: true },
+        orderBy: { createdAt: 'desc' },
+        take,
+      }),
+      this.prisma.resourceBookmark.findMany({
+        where: { userId, resource: { courseCode: { not: null } } },
+        select: { resource: { select: { courseCode: true } } },
+        orderBy: { createdAt: 'desc' },
+        take,
+      }),
+      this.prisma.workspaceMember.findMany({
+        where: { userId, workspace: { courseCode: { not: null } } },
+        select: { workspace: { select: { courseCode: true } } },
+        orderBy: { joinedAt: 'desc' },
+        take,
+      }),
+    ]);
+
+    const counts = new Map<string, number>();
+    const add = (code: string | null | undefined) => {
+      const key = code?.trim().toUpperCase();
+      if (key) {
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    };
+    discussions.forEach((row) => add(row.courseCode));
+    resources.forEach((row) => add(row.courseCode));
+    bookmarks.forEach((row) => add(row.resource.courseCode));
+    memberships.forEach((row) => add(row.workspace.courseCode));
+
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, INFERRED_COURSE_LIMIT)
+      .map(([code]) => code);
   }
 
   // Mentors the viewer already asked for, or blocked in either direction.
@@ -580,7 +646,10 @@ export class MentoringProfileService {
       role,
       ...(rawScore === undefined
         ? {}
-        : { matchScore: mentorMatchScore(rawScore) }),
+        : {
+            matchScore: mentorMatchScore(rawScore),
+            matchLevel: mentorMatchLevel(rawScore),
+          }),
     };
   }
 

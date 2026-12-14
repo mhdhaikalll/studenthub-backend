@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseUUIDPipe,
@@ -24,11 +25,14 @@ import {
 } from '../common/swagger/api-responses';
 import {
   SystemHealthDto,
+  SystemInfoDto,
+  SystemInfraDto,
   SystemMetricsDto,
 } from '../common/swagger/system-response.dto';
 import { DiscussionsService } from '../discussions/discussions.service';
 import { AdminService } from './admin.service';
 import {
+  DeleteUserDto,
   ListDiscussionsDto,
   ListMentorsDto,
   ListUsersDto,
@@ -54,9 +58,9 @@ export class AdminController {
 
   @Get('system-health')
   @ApiOperation({
-    summary: 'Probe the database, Redis and object storage',
+    summary: 'Probe the database, Redis, storage, assistant and mail relay',
     description:
-      'Each dependency is probed with a 2s timeout. Status is "degraded" only when the database fails; Redis and storage failures appear in checks without failing the whole endpoint.',
+      'Each dependency is probed with its own timeout and graded up, slow, down or not-configured by latency. level is "outage" when the database is down, "degraded" when any other dependency is down or anything is slow, else "operational". status (ok or degraded, database only) and checks are kept for older clients.',
   })
   @ApiResponse({ status: 200, type: SystemHealthDto })
   @ApiUnauthorizedError()
@@ -78,6 +82,32 @@ export class AdminController {
     return this.admin.metrics();
   }
 
+  @Get('system-infra')
+  @ApiOperation({
+    summary: 'Read host, container and API traffic signals from Prometheus',
+    description:
+      'Host CPU, memory, load and disk (node-exporter), per-service container state (cAdvisor), API request rate, error ratio and latency (the backend metrics port), scrape target health and threshold alerts. Cached for 10s. available=false with a reason when PROMETHEUS_URL is unset or unreachable; each section is also independently available or not.',
+  })
+  @ApiResponse({ status: 200, type: SystemInfraDto })
+  @ApiUnauthorizedError()
+  @ApiForbiddenError()
+  infra() {
+    return this.admin.infra();
+  }
+
+  @Get('system-info')
+  @ApiOperation({
+    summary: 'Read the running build, migration state and backup freshness',
+    description:
+      'Build metadata baked into the image, the latest applied Prisma migration with any failed or pending ones, and the last backup run as reported by the backup container.',
+  })
+  @ApiResponse({ status: 200, type: SystemInfoDto })
+  @ApiUnauthorizedError()
+  @ApiForbiddenError()
+  info() {
+    return this.admin.info();
+  }
+
   @Get('users')
   users(@Query() query: ListUsersDto) {
     return this.admin.users(query);
@@ -90,6 +120,20 @@ export class AdminController {
     @Body() dto: UpdateUserDto,
   ) {
     return this.admin.updateUser(userId, user.id, dto);
+  }
+
+  @Delete('users/:userId')
+  @ApiOperation({
+    summary: 'Delete a user (soft by default, or hard)',
+    description:
+      'mode=soft (default) anonymises and locks the account but keeps its content. mode=hard removes the user and cascades to everything they own. Admins cannot be deleted directly; demote them first. You cannot delete yourself.',
+  })
+  deleteUser(
+    @CurrentUser() user: AuthUser,
+    @Param('userId', ParseUUIDPipe) userId: string,
+    @Query() query: DeleteUserDto,
+  ) {
+    return this.admin.deleteUser(userId, user.id, query.mode);
   }
 
   @Get('discussions')

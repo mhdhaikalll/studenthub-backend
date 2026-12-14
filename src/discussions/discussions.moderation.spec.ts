@@ -1,3 +1,4 @@
+import type { BadgesService } from '../badges/badges.service';
 import { NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -34,6 +35,7 @@ function build({ visibleComments = 3 } = {}) {
     prisma,
     { create: jest.fn() } as unknown as NotificationsService,
     new PersonalizationService(prisma),
+    { evaluateContent: jest.fn() } as unknown as BadgesService,
   );
 
   return {

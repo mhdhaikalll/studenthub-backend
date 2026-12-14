@@ -7,6 +7,10 @@ import { redisUrl } from '../redis/redis.config';
 import { StorageModule } from '../storage/storage.module';
 import { AdminController } from './admin.controller';
 import { AdminService } from './admin.service';
+import { PrometheusClient } from './system/prometheus.client';
+import { QueueMetrics } from './system/queue-metrics';
+import { SystemInfoService } from './system/system-info.service';
+import { SystemInfraService } from './system/system-infra.service';
 
 @Module({
   imports: [
@@ -19,6 +23,12 @@ import { AdminService } from './admin.service';
       : []),
   ],
   controllers: [AdminController],
-  providers: [AdminService],
+  providers: [
+    AdminService,
+    PrometheusClient,
+    SystemInfraService,
+    SystemInfoService,
+    QueueMetrics,
+  ],
 })
 export class AdminModule {}

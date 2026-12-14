@@ -1,3 +1,4 @@
+import type { BadgesService } from '../badges/badges.service';
 import { HttpException } from '@nestjs/common';
 import { StorageFileNotFoundError } from '@nestjs/storage';
 import { Role } from '@prisma/client';
@@ -8,7 +9,7 @@ import {
 import { PersonalizationService } from '../personalization/personalization.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { StorageDisk } from '@nestjs/storage';
-import { ResourcesService } from './resources.service';
+import { ResourcesService, SUMMARY_EXCERPT_CHARS } from './resources.service';
 import { TextExtractionService } from './text-extraction.service';
 
 function build({ entitled = false, points = 5, stored = true } = {}) {
@@ -28,13 +29,31 @@ function build({ entitled = false, points = 5, stored = true } = {}) {
     uploaderId: 'owner',
   };
 
+  const summaryRow = {
+    id: 'r1',
+    title: 'Notes',
+    extractedText: 'alpha '.repeat(10),
+  };
   const prisma = {
     resource: {
       findUnique: jest.fn().mockResolvedValue(resourceRow),
       findFirst: jest
         .fn()
-        .mockImplementation(({ where }: { where: { isHidden?: boolean } }) =>
-          Promise.resolve(where.isHidden === false ? resourceRow : null),
+        .mockImplementation(
+          (args: {
+            where: { isHidden?: boolean };
+            select?: Record<string, unknown>;
+          }) => {
+            if (args.where.isHidden !== false) {
+              return Promise.resolve(null);
+            }
+            // summary() selects exactly these three fields; every other caller
+            // uses CARD_SELECT, which the download tests rely on.
+            const isSummary = args.select
+              ? 'extractedText' in args.select
+              : false;
+            return Promise.resolve(isSummary ? summaryRow : resourceRow);
+          },
         ),
     },
     resourceDownload: {
@@ -75,6 +94,7 @@ function build({ entitled = false, points = 5, stored = true } = {}) {
     new PersonalizationService(prisma),
     {} as TextExtractionService,
     storage,
+    { evaluateContent: jest.fn() } as unknown as BadgesService,
   );
 
   return { service, prisma, chargeDownload, tx };
@@ -160,5 +180,71 @@ describe('ResourcesService hidden resources', () => {
       service.download('r1', { id: 'student', role: Role.STUDENT }),
     ).rejects.toThrow('Resource not found');
     expect(chargeDownload).not.toHaveBeenCalled();
+  });
+});
+
+describe('ResourcesService.summary', () => {
+  it('returns the excerpt and marks a long document truncated', async () => {
+    const { service } = build();
+    const summary = await service.summary('r1');
+    expect(summary).toEqual({
+      id: 'r1',
+      title: 'Notes',
+      excerpt: 'alpha '.repeat(10),
+      truncated: false,
+    });
+  });
+
+  it('caps the excerpt and never returns a storage key', async () => {
+    const { service, prisma } = build();
+    (prisma.resource.findFirst as jest.Mock).mockResolvedValueOnce({
+      id: 'r1',
+      title: 'Notes',
+      extractedText: 'x'.repeat(SUMMARY_EXCERPT_CHARS + 500),
+    });
+    const summary = await service.summary('r1');
+    expect(summary.excerpt).toHaveLength(SUMMARY_EXCERPT_CHARS);
+    expect(summary.truncated).toBe(true);
+    expect(Object.keys(summary).sort()).toEqual([
+      'excerpt',
+      'id',
+      'title',
+      'truncated',
+    ]);
+  });
+
+  it('returns an empty excerpt when nothing was extracted', async () => {
+    const { service, prisma } = build();
+    (prisma.resource.findFirst as jest.Mock).mockResolvedValueOnce({
+      id: 'r1',
+      title: 'Scanned',
+      extractedText: null,
+    });
+    await expect(service.summary('r1')).resolves.toMatchObject({
+      excerpt: '',
+      truncated: false,
+    });
+  });
+
+  it('404s for a missing or hidden resource', async () => {
+    const { service, prisma } = build();
+    (prisma.resource.findFirst as jest.Mock).mockResolvedValueOnce(null);
+    await expect(service.summary('gone')).rejects.toThrow('Resource not found');
+  });
+
+  it('only reads visible rows and never selects file keys', async () => {
+    const { service, prisma } = build();
+    await service.summary('r1');
+    const [[call]] = (prisma.resource.findFirst as jest.Mock).mock.calls as [
+      [
+        {
+          where: { isHidden?: boolean };
+          select: Record<string, boolean>;
+        },
+      ],
+    ];
+    expect(call.where.isHidden).toBe(false);
+    expect(call.select).not.toHaveProperty('fileKey');
+    expect(call.select).not.toHaveProperty('fileUrl');
   });
 });

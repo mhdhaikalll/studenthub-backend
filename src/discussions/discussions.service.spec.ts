@@ -1,3 +1,4 @@
+import type { BadgesService } from '../badges/badges.service';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -64,15 +65,24 @@ function build(existing?: VoteRow, hidden = false) {
       .mockImplementation((fn: (client: unknown) => unknown) => fn(tx)),
   } as unknown as PrismaService;
 
+  const evaluateContent = jest.fn();
   const service = new DiscussionsService(
     prisma,
     { create: jest.fn() } as unknown as NotificationsService,
     new PersonalizationService(prisma),
+    { evaluateContent } as unknown as BadgesService,
   );
-  return { service, tx, discussionUpdates };
+  return { service, tx, discussionUpdates, evaluateContent };
 }
 
 describe('DiscussionsService.vote', () => {
+  it('re-checks the author’s badges, not the voter’s', async () => {
+    const { service, evaluateContent } = build();
+    await service.vote('d1', 'u1', 1);
+    expect(evaluateContent).toHaveBeenCalledWith('author');
+    expect(evaluateContent).not.toHaveBeenCalledWith('u1');
+  });
+
   it('creates a vote and recomputes the stored score', async () => {
     const { service, tx } = build();
     await expect(service.vote('d1', 'u1', 1)).resolves.toEqual({
