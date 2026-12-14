@@ -31,6 +31,7 @@ import {
   DeleteMode,
   ListDiscussionsDto,
   ListMentorsDto,
+  ListResourcesAdminDto,
   ListUsersDto,
   ListWorkspacesDto,
   UpdateUserDto,
@@ -110,6 +111,21 @@ const DISCUSSION_SELECT = {
   createdAt: true,
   author: { select: { id: true, fullName: true, email: true } },
 } satisfies Prisma.DiscussionSelect;
+
+// The file key and extracted text stay server-side; the admin list needs neither.
+const RESOURCE_SELECT = {
+  id: true,
+  title: true,
+  fileName: true,
+  fileType: true,
+  fileSize: true,
+  category: true,
+  courseCode: true,
+  isHidden: true,
+  createdAt: true,
+  uploader: { select: { id: true, fullName: true, email: true } },
+  _count: { select: { downloads: true, bookmarks: true } },
+} satisfies Prisma.ResourceSelect;
 
 const COMMENT_SELECT = {
   id: true,
@@ -464,6 +480,57 @@ export class AdminService {
     ]);
 
     return { data: rows, meta: meta(page, limit, total) };
+  }
+
+  // Hidden rows included; the pending report count lets the list flag what is under review.
+  async resources(query: ListResourcesAdminDto) {
+    const { page, limit, skip } = paging(query.page, query.limit);
+    const where: Prisma.ResourceWhereInput = {
+      ...(query.isHidden !== undefined ? { isHidden: query.isHidden } : {}),
+      ...(query.search
+        ? {
+            OR: [
+              { title: { contains: query.search, mode: 'insensitive' } },
+              { fileName: { contains: query.search, mode: 'insensitive' } },
+              { courseCode: { contains: query.search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+
+    const [total, rows] = await Promise.all([
+      this.prisma.resource.count({ where }),
+      this.prisma.resource.findMany({
+        where,
+        select: RESOURCE_SELECT,
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+    ]);
+
+    const pending = rows.length
+      ? await this.prisma.report.groupBy({
+          by: ['targetId'],
+          where: {
+            targetType: 'RESOURCE',
+            status: 'PENDING',
+            targetId: { in: rows.map((row) => row.id) },
+          },
+          _count: { _all: true },
+        })
+      : [];
+    const pendingById = new Map(
+      pending.map((entry) => [entry.targetId, entry._count._all]),
+    );
+
+    return {
+      data: rows.map((row) => ({
+        ...row,
+        pendingReports: pendingById.get(row.id) ?? 0,
+      })),
+      meta: meta(page, limit, total),
+    };
   }
 
   async comments(discussionId: string) {

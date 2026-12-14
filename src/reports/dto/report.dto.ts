@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
@@ -88,4 +89,11 @@ export class DecideReportDto {
   @Min(1)
   @Max(3650)
   suspendDays?: number;
+
+  // Only with ACTIONED on a DISCUSSION or RESOURCE: delete the content instead
+  // of hiding it. Irreversible; a resource's stored file is removed too.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  deleteContent?: boolean;
 }

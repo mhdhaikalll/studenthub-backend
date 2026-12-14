@@ -18,8 +18,16 @@ function build({
   targetRole = 'STUDENT',
   duplicateError = false,
 } = {}) {
-  const discussionUpdate = jest.fn().mockResolvedValue({});
-  const resourceUpdate = jest.fn().mockResolvedValue({});
+  const discussionUpdate = jest.fn().mockResolvedValue({ count: 1 });
+  const resourceUpdate = jest.fn().mockResolvedValue({ count: 1 });
+  const discussionDeleteMany = jest.fn().mockResolvedValue({ count: 1 });
+  const resourceFindUnique = jest
+    .fn()
+    .mockResolvedValue({ fileKey: 'resources/r1.pdf' });
+  const resourceDelete = jest.fn().mockResolvedValue({});
+  const siblingFindMany = jest.fn().mockResolvedValue([]);
+  const siblingUpdateMany = jest.fn().mockResolvedValue({ count: 0 });
+  const storageDelete = jest.fn().mockResolvedValue(undefined);
   const workspaceUpdate = jest.fn().mockResolvedValue({});
   const profileUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
   const userUpdate = jest.fn().mockResolvedValue({});
@@ -41,12 +49,23 @@ function build({
     : jest.fn().mockResolvedValue({ id: 'rep1' });
 
   const tx = {
-    discussion: { update: discussionUpdate },
-    resource: { update: resourceUpdate },
+    discussion: {
+      updateMany: discussionUpdate,
+      deleteMany: discussionDeleteMany,
+    },
+    resource: {
+      updateMany: resourceUpdate,
+      findUnique: resourceFindUnique,
+      delete: resourceDelete,
+    },
     workspace: { update: workspaceUpdate },
     mentoringProfile: { updateMany: profileUpdateMany },
     user: { update: userUpdate },
-    report: { update: reportUpdate },
+    report: {
+      update: reportUpdate,
+      findMany: siblingFindMany,
+      updateMany: siblingUpdateMany,
+    },
   };
 
   const prisma = {
@@ -95,7 +114,18 @@ function build({
     create: jest.fn(),
   } as unknown as NotificationsService;
   return {
-    service: new ReportsService(prisma, notifications, { evaluateContent: jest.fn() } as unknown as BadgesService),
+    service: new ReportsService(
+      prisma,
+      notifications,
+      { evaluateContent: jest.fn() } as unknown as BadgesService,
+      { delete: storageDelete } as never,
+    ),
+    notifications,
+    discussionDeleteMany,
+    resourceDelete,
+    siblingFindMany,
+    siblingUpdateMany,
+    storageDelete,
     reportCreate,
     reportFindFirst,
     discussionUpdate,
@@ -276,6 +306,115 @@ describe('ReportsService.decide', () => {
       data: { isActive: false },
     });
     expect(result.actionTaken).toBe('Mentor profile deactivated');
+  });
+});
+
+describe('ReportsService.decide with deleteContent', () => {
+  const resourceReport = {
+    id: 'rep1',
+    targetType: ReportTargetType.RESOURCE,
+    targetId: 'r1',
+    targetUserId: 'owner',
+    reporterId: 'reporter',
+  };
+
+  it('deletes a reported discussion instead of hiding it', async () => {
+    const { service, discussionUpdate, discussionDeleteMany } = build();
+    const result = await service.decide('rep1', 'admin', {
+      status: 'ACTIONED',
+      deleteContent: true,
+    });
+    expect(discussionDeleteMany).toHaveBeenCalledWith({ where: { id: 'd1' } });
+    expect(discussionUpdate).not.toHaveBeenCalled();
+    expect(result.actionTaken).toBe('Discussion deleted');
+  });
+
+  it('deletes a reported resource and its stored file after commit', async () => {
+    const { service, prisma, resourceDelete, storageDelete } = build();
+    (prisma.report.findUnique as Mock).mockResolvedValue(resourceReport);
+    const result = await service.decide('rep1', 'admin', {
+      status: 'ACTIONED',
+      deleteContent: true,
+    });
+    expect(resourceDelete).toHaveBeenCalledWith({ where: { id: 'r1' } });
+    expect(storageDelete).toHaveBeenCalledWith('resources/r1.pdf');
+    expect(result.actionTaken).toBe('Resource and its file deleted');
+  });
+
+  it('still records the decision when the file cannot be removed', async () => {
+    const { service, prisma, storageDelete } = build();
+    (prisma.report.findUnique as Mock).mockResolvedValue(resourceReport);
+    storageDelete.mockRejectedValue(new Error('storage down'));
+    const result = await service.decide('rep1', 'admin', {
+      status: 'ACTIONED',
+      deleteContent: true,
+    });
+    expect(result.actionTaken).toBe('Resource and its file deleted');
+  });
+
+  it('closes other pending reports on the same content and notifies their reporters', async () => {
+    const { service, siblingFindMany, siblingUpdateMany, notifications } =
+      build();
+    siblingFindMany.mockResolvedValue([{ id: 'rep2', reporterId: 'other' }]);
+    await service.decide('rep1', 'admin', {
+      status: 'ACTIONED',
+      deleteContent: true,
+      adminNote: 'Spam',
+    });
+    expect(siblingUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: { in: ['rep2'] } },
+        data: expect.objectContaining({
+          status: 'ACTIONED',
+          actionTaken: 'Discussion deleted',
+        }) as unknown,
+      }),
+    );
+    const notify = (notifications as unknown as { create: Mock }).create;
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'other', referenceId: 'rep2' }),
+    );
+  });
+
+  it('reports content that is already gone instead of failing', async () => {
+    const { service, discussionDeleteMany } = build();
+    discussionDeleteMany.mockResolvedValue({ count: 0 });
+    const result = await service.decide('rep1', 'admin', {
+      status: 'ACTIONED',
+      deleteContent: true,
+    });
+    expect(result.actionTaken).toBe('Discussion was already deleted');
+  });
+
+  it('rejects deleteContent without ACTIONED', async () => {
+    const { service, discussionDeleteMany } = build();
+    await expect(
+      service.decide('rep1', 'admin', {
+        status: 'DISMISSED',
+        deleteContent: true,
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(discussionDeleteMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects deleteContent on a workspace report', async () => {
+    const { service, prisma } = build();
+    (prisma.report.findUnique as Mock).mockResolvedValue({
+      ...resourceReport,
+      targetType: ReportTargetType.WORKSPACE,
+    });
+    await expect(
+      service.decide('rep1', 'admin', {
+        status: 'ACTIONED',
+        deleteContent: true,
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('hiding (the default) closes no other reports', async () => {
+    const { service, siblingUpdateMany } = build();
+    await service.decide('rep1', 'admin', { status: 'ACTIONED' });
+    expect(siblingUpdateMany).not.toHaveBeenCalled();
   });
 });
 

@@ -1,9 +1,12 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { StorageDisk } from '@nestjs/storage';
 import { Prisma, Report, ReportStatus, ReportTargetType } from '@prisma/client';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BadgesService } from '../badges/badges.service';
@@ -20,12 +23,29 @@ function paginationMeta(page: number, limit: number, total: number) {
   return { page, limit, total, totalPages: Math.ceil(total / limit) };
 }
 
+// Content types an admin may delete outright when actioning a report.
+const DELETABLE: ReportTargetType[] = [
+  ReportTargetType.DISCUSSION,
+  ReportTargetType.RESOURCE,
+];
+
+/** What the reported item looks like now, so the admin can see what they act on. */
+export type ReportTargetPreview = {
+  title: string | null;
+  isHidden: boolean;
+  /** The row no longer exists (deleted by its owner or by an earlier decision). */
+  deleted: boolean;
+};
+
 @Injectable()
 export class ReportsService {
+  private readonly logger = new Logger(ReportsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly badges: BadgesService,
+    @Inject(StorageDisk) private readonly storage: StorageDisk,
   ) {}
 
   // The owner is derived from the target row, never supplied by the client.
@@ -137,7 +157,12 @@ export class ReportsService {
           createdAt: true,
           reporter: { select: { id: true, fullName: true } },
           targetUser: {
-            select: { id: true, fullName: true, suspendedUntil: true },
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              suspendedUntil: true,
+            },
           },
         },
         orderBy: { createdAt: 'desc' },
@@ -146,10 +171,63 @@ export class ReportsService {
       }),
     ]);
 
+    const previews = await this.previews(rows);
     return {
-      data: rows,
+      data: rows.map((row) => ({
+        ...row,
+        target: previews.get(`${row.targetType}:${row.targetId}`) ?? null,
+      })),
       meta: paginationMeta(page, limit, total),
     };
+  }
+
+  // Two batched reads per page, not one per row. Workspace and mentoring
+  // targets carry no preview; only content that can be deleted is described.
+  private async previews(
+    rows: { targetType: ReportTargetType; targetId: string }[],
+  ): Promise<Map<string, ReportTargetPreview>> {
+    const idsOf = (type: ReportTargetType) => [
+      ...new Set(
+        rows.filter((r) => r.targetType === type).map((r) => r.targetId),
+      ),
+    ];
+    const discussionIds = idsOf(ReportTargetType.DISCUSSION);
+    const resourceIds = idsOf(ReportTargetType.RESOURCE);
+    const [discussions, resources] = await Promise.all([
+      discussionIds.length
+        ? this.prisma.discussion.findMany({
+            where: { id: { in: discussionIds } },
+            select: { id: true, title: true, isHidden: true },
+          })
+        : [],
+      resourceIds.length
+        ? this.prisma.resource.findMany({
+            where: { id: { in: resourceIds } },
+            select: { id: true, title: true, isHidden: true },
+          })
+        : [],
+    ]);
+
+    const map = new Map<string, ReportTargetPreview>();
+    const fill = (
+      type: ReportTargetType,
+      ids: string[],
+      found: { id: string; title: string; isHidden: boolean }[],
+    ) => {
+      const byId = new Map(found.map((row) => [row.id, row]));
+      for (const id of ids) {
+        const row = byId.get(id);
+        map.set(
+          `${type}:${id}`,
+          row
+            ? { title: row.title, isHidden: row.isHidden, deleted: false }
+            : { title: null, isHidden: false, deleted: true },
+        );
+      }
+    };
+    fill(ReportTargetType.DISCUSSION, discussionIds, discussions);
+    fill(ReportTargetType.RESOURCE, resourceIds, resources);
+    return map;
   }
 
   // Resolving a report can also suspend the account for a bounded window;
@@ -171,6 +249,15 @@ export class ReportsService {
     if (dto.suspendDays !== undefined && dto.status !== 'ACTIONED') {
       throw new BadRequestException('suspendDays requires ACTIONED');
     }
+    const deleting = dto.deleteContent === true;
+    if (deleting && dto.status !== 'ACTIONED') {
+      throw new BadRequestException('deleteContent requires ACTIONED');
+    }
+    if (deleting && !DELETABLE.includes(report.targetType)) {
+      throw new BadRequestException(
+        'Only a reported discussion or resource can be deleted',
+      );
+    }
 
     const target = await this.prisma.user.findUnique({
       where: { id: report.targetUserId },
@@ -186,40 +273,89 @@ export class ReportsService {
       throw new BadRequestException(ADMIN_TARGET_ERROR);
     }
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const actionTaken =
-        dto.status === 'ACTIONED'
-          ? await this.applyContentAction(
-              tx,
-              report.targetType,
-              report.targetId,
-              report.targetUserId,
-            )
-          : null;
-      if (suspendedUntil) {
-        await tx.user.update({
-          where: { id: report.targetUserId },
-          data: { suspendedUntil },
+    const reviewedAt = new Date();
+    const { updated, fileKey, siblings } = await this.prisma.$transaction(
+      async (tx) => {
+        let actionTaken: string | null = null;
+        let fileKey: string | null = null;
+        if (dto.status === 'ACTIONED' && deleting) {
+          ({ actionTaken, fileKey } = await this.deleteContent(
+            tx,
+            report.targetType,
+            report.targetId,
+          ));
+        } else if (dto.status === 'ACTIONED') {
+          actionTaken = await this.applyContentAction(
+            tx,
+            report.targetType,
+            report.targetId,
+            report.targetUserId,
+          );
+        }
+        if (suspendedUntil) {
+          await tx.user.update({
+            where: { id: report.targetUserId },
+            data: { suspendedUntil },
+          });
+        }
+
+        // Once the content is gone, other open reports on it have nothing
+        // left to decide, so they close with the same outcome.
+        const siblings = deleting
+          ? await tx.report.findMany({
+              where: {
+                id: { not: id },
+                targetType: report.targetType,
+                targetId: report.targetId,
+                status: ReportStatus.PENDING,
+              },
+              select: { id: true, reporterId: true },
+            })
+          : [];
+        if (siblings.length) {
+          await tx.report.updateMany({
+            where: { id: { in: siblings.map((s) => s.id) } },
+            data: {
+              status: ReportStatus.ACTIONED,
+              adminNote: dto.adminNote ?? null,
+              reviewedById: reviewerId,
+              reviewedAt,
+              actionTaken,
+            },
+          });
+        }
+
+        const updated = await tx.report.update({
+          where: { id },
+          data: {
+            status: dto.status,
+            adminNote: dto.adminNote ?? null,
+            reviewedById: reviewerId,
+            reviewedAt,
+            actionTaken,
+          },
+          select: {
+            id: true,
+            targetUserId: true,
+            reporterId: true,
+            status: true,
+            actionTaken: true,
+          },
         });
+        return { updated, fileKey, siblings };
+      },
+    );
+
+    // The row is already gone, so a storage failure must not fail the decision.
+    if (fileKey) {
+      try {
+        await this.storage.delete(fileKey);
+      } catch (error) {
+        this.logger.error(
+          `Report ${id}: deleted resource left an orphaned file ${fileKey}: ${String(error)}`,
+        );
       }
-      return tx.report.update({
-        where: { id },
-        data: {
-          status: dto.status,
-          adminNote: dto.adminNote ?? null,
-          reviewedById: reviewerId,
-          reviewedAt: new Date(),
-          actionTaken,
-        },
-        select: {
-          id: true,
-          targetUserId: true,
-          reporterId: true,
-          status: true,
-          actionTaken: true,
-        },
-      });
-    });
+    }
 
     // Hidden content no longer counts toward the owner's badges.
     if (
@@ -230,13 +366,18 @@ export class ReportsService {
       await this.badges.evaluateContent(report.targetUserId);
     }
 
-    await this.notifications.create({
-      userId: report.reporterId,
-      type: 'REPORT',
-      title: 'Report resolved',
-      message: `Your report was ${dto.status.toLowerCase()}`,
-      referenceId: report.id,
-    });
+    for (const target of [
+      { id: report.id, reporterId: report.reporterId },
+      ...siblings,
+    ]) {
+      await this.notifications.create({
+        userId: target.reporterId,
+        type: 'REPORT',
+        title: 'Report resolved',
+        message: `Your report was ${dto.status.toLowerCase()}`,
+        referenceId: target.id,
+      });
+    }
 
     return updated;
   }
@@ -299,7 +440,9 @@ export class ReportsService {
     }
   }
 
-  // Content is hidden, never deleted, so evidence survives the review.
+  // The default action hides content so evidence survives the review; deletion
+  // is a separate, explicit choice (deleteContent). updateMany keeps a
+  // revisited decision from failing when the content has since been removed.
   private async applyContentAction(
     tx: Prisma.TransactionClient,
     targetType: ReportTargetType,
@@ -307,18 +450,20 @@ export class ReportsService {
     targetUserId: string,
   ): Promise<string> {
     switch (targetType) {
-      case ReportTargetType.DISCUSSION:
-        await tx.discussion.update({
+      case ReportTargetType.DISCUSSION: {
+        const { count } = await tx.discussion.updateMany({
           where: { id: targetId },
           data: { isHidden: true },
         });
-        return 'Discussion hidden';
-      case ReportTargetType.RESOURCE:
-        await tx.resource.update({
+        return count ? 'Discussion hidden' : 'Discussion was already deleted';
+      }
+      case ReportTargetType.RESOURCE: {
+        const { count } = await tx.resource.updateMany({
           where: { id: targetId },
           data: { isHidden: true },
         });
-        return 'Resource hidden';
+        return count ? 'Resource hidden' : 'Resource was already deleted';
+      }
       case ReportTargetType.WORKSPACE:
         await tx.workspace.update({
           where: { id: targetId },
@@ -338,5 +483,37 @@ export class ReportsService {
       default:
         throw new BadRequestException('Unsupported report target');
     }
+  }
+
+  // Irreversible. Comments, votes, bookmarks and downloads cascade with the
+  // row; a resource's file key is returned so it is removed after commit.
+  private async deleteContent(
+    tx: Prisma.TransactionClient,
+    targetType: ReportTargetType,
+    targetId: string,
+  ): Promise<{ actionTaken: string; fileKey: string | null }> {
+    if (targetType === ReportTargetType.DISCUSSION) {
+      const { count } = await tx.discussion.deleteMany({
+        where: { id: targetId },
+      });
+      return {
+        actionTaken: count
+          ? 'Discussion deleted'
+          : 'Discussion was already deleted',
+        fileKey: null,
+      };
+    }
+    const resource = await tx.resource.findUnique({
+      where: { id: targetId },
+      select: { fileKey: true },
+    });
+    if (!resource) {
+      return { actionTaken: 'Resource was already deleted', fileKey: null };
+    }
+    await tx.resource.delete({ where: { id: targetId } });
+    return {
+      actionTaken: 'Resource and its file deleted',
+      fileKey: resource.fileKey,
+    };
   }
 }

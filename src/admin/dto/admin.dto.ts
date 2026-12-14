@@ -91,6 +91,32 @@ export class ListDiscussionsDto {
   limit?: number;
 }
 
+export class ListResourcesAdminDto {
+  // Matches title, file name or course code.
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  search?: string;
+
+  @IsOptional()
+  @Transform(toBool)
+  @IsBoolean()
+  isHidden?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
 export class ModerateDto {
   @Transform(toBool)
   @IsBoolean()

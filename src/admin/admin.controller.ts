@@ -30,11 +30,13 @@ import {
   SystemMetricsDto,
 } from '../common/swagger/system-response.dto';
 import { DiscussionsService } from '../discussions/discussions.service';
+import { ResourcesService } from '../resources/resources.service';
 import { AdminService } from './admin.service';
 import {
   DeleteUserDto,
   ListDiscussionsDto,
   ListMentorsDto,
+  ListResourcesAdminDto,
   ListUsersDto,
   ListWorkspacesDto,
   ModerateDto,
@@ -54,6 +56,7 @@ export class AdminController {
   constructor(
     private readonly admin: AdminService,
     private readonly discussions: DiscussionsService,
+    private readonly resources: ResourcesService,
   ) {}
 
   @Get('system-health')
@@ -165,6 +168,29 @@ export class AdminController {
       commentId,
       dto.isHidden,
     );
+  }
+
+  @Get('resources')
+  @ApiOperation({
+    summary: 'List every resource, hidden ones included',
+    description:
+      'Newest first. Each row carries `pendingReports`, the number of open reports against it.',
+  })
+  listResources(@Query() query: ListResourcesAdminDto) {
+    return this.admin.resources(query);
+  }
+
+  @Patch('resources/:resourceId')
+  @ApiOperation({
+    summary: 'Hide or restore a resource',
+    description:
+      'A hidden resource leaves the library, search and downloads; its row and file are kept.',
+  })
+  moderateResource(
+    @Param('resourceId', ParseUUIDPipe) resourceId: string,
+    @Body() dto: ModerateDto,
+  ) {
+    return this.resources.moderate(resourceId, dto.isHidden);
   }
 
   @Get('mentors')

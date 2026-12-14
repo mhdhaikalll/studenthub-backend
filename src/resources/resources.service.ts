@@ -274,6 +274,26 @@ export class ResourcesService {
     await this.badges.evaluateContent(actor.id);
   }
 
+  // Admin moderation: a hidden resource leaves the library and downloads but
+  // keeps its row and file, so the decision can be reversed.
+  async moderate(id: string, isHidden: boolean) {
+    const resource = await this.prisma.resource.findUnique({
+      where: { id },
+      select: { id: true },
+    });
+    if (!resource) {
+      throw new NotFoundException('Resource not found');
+    }
+    const updated = await this.prisma.resource.update({
+      where: { id },
+      data: { isHidden },
+      select: { id: true, isHidden: true, uploaderId: true },
+    });
+    // Hidden content stops counting toward badges; unhiding restores it.
+    await this.badges.evaluateContent(updated.uploaderId);
+    return { id: updated.id, isHidden: updated.isHidden };
+  }
+
   async bookmark(id: string, userId: string) {
     await this.requireExists(id);
     await this.prisma.resourceBookmark.upsert({
@@ -335,7 +355,10 @@ export class ResourcesService {
   }
 
   // The entitlement insert is the idempotency guard, so a double click cannot debit twice.
-  private async chargeOnce(resourceId: string, userId: string): Promise<boolean> {
+  private async chargeOnce(
+    resourceId: string,
+    userId: string,
+  ): Promise<boolean> {
     try {
       return await this.prisma.$transaction(async (tx) => {
         // ON CONFLICT DO NOTHING: a second insert affects 0 rows and skips the charge.
