@@ -10,10 +10,10 @@ Part of **StudentHub**, which is four repositories:
 
 | Repository | Role |
 | --- | --- |
-| `studenthub-frontend` | Vue 3 PWA |
+| [`studenthub-frontend`](https://github.com/mhdhaikalll/studenthub-frontend) | Vue 3 PWA |
 | **`studenthub-backend`** (this one) | NestJS API |
-| `studenthub-chatbot` | FastAPI assistant and digest companion; reads this API with the student's own token |
-| `studenthub-infrastructure` | Docker Compose, nginx, backups, monitoring; builds and runs this image |
+| [`studenthub-chatbot`](https://github.com/mhdhaikalll/studenthub-chatbot) | FastAPI assistant and digest companion; reads this API with the student's own token |
+| [`studenthub-infrastructure`](https://github.com/mhdhaikalll/studenthub-infrastructure) | Docker Compose, nginx, backups, monitoring; builds and runs this image |
 
 ## Modules
 
