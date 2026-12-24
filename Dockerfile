@@ -26,6 +26,9 @@ RUN npm prune --omit=dev \
 
 # ---- runtime ----
 FROM base AS runtime
+# Node 22 ships npm 10, whose bundled cross-spawn fails the release scan
+# (CVE-2026-137199). npx is needed here for `prisma migrate deploy`.
+RUN npm install -g npm@11.21.3 && npm cache clean --force
 ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
