@@ -2,7 +2,7 @@
 
 # bcrypt ships prebuilt binaries for glibc and musl, but Prisma's engine needs
 # OpenSSL, which the slim base does not include.
-FROM node:22-bookworm-slim AS base
+FROM node:26-bookworm-slim AS base
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
