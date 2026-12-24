@@ -1,0 +1,28 @@
+name: migration-guard
+
+# Rollback runs the previous image on the new schema, so migrations must be
+# expand-only. A deliberate contract step needs the label "migration:contract".
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migration-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check migrations
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          ALLOWED: ${{ contains(github.event.pull_request.labels.*.name, 'migration:contract') }}
+        run: bash .github/scripts/migration-guard.sh

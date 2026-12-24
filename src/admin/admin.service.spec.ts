@@ -47,9 +47,10 @@ function build({
     configured: false,
     ping: jest.fn(),
   } as unknown as RedisService;
+  const storageDelete = jest.fn().mockResolvedValue(undefined);
   const storage = {
     exists: jest.fn().mockResolvedValue(false),
-    delete: jest.fn().mockResolvedValue(undefined),
+    delete: storageDelete,
   } as unknown as StorageDisk;
   const queue = {
     getJobCounts: jest.fn().mockResolvedValue({ waiting: 0 }),
@@ -69,6 +70,7 @@ function build({
     resourceFindMany,
     findMany,
     storage,
+    storageDelete,
     queue,
     redis,
   };
@@ -148,7 +150,7 @@ describe('AdminService.deleteUser', () => {
   });
 
   it('removes the stored files of a hard-deleted uploader', async () => {
-    const { service, storage, resourceFindMany } = build({
+    const { service, storageDelete, resourceFindMany } = build({
       targetRole: Role.STUDENT,
     });
     resourceFindMany.mockResolvedValue([
@@ -156,20 +158,20 @@ describe('AdminService.deleteUser', () => {
       { fileKey: 'b.pdf' },
     ]);
     const result = await service.deleteUser('target', 'admin', 'hard');
-    expect(storage.delete).toHaveBeenCalledWith('a.pdf');
-    expect(storage.delete).toHaveBeenCalledWith('b.pdf');
+    expect(storageDelete).toHaveBeenCalledWith('a.pdf');
+    expect(storageDelete).toHaveBeenCalledWith('b.pdf');
     expect(result).toMatchObject({ orphanedFiles: [] });
   });
 
   it('still succeeds, and reports the key, when a file cannot be removed', async () => {
-    const { service, storage, resourceFindMany } = build({
+    const { service, storageDelete, resourceFindMany } = build({
       targetRole: Role.STUDENT,
     });
     resourceFindMany.mockResolvedValue([
       { fileKey: 'a.pdf' },
       { fileKey: 'b.pdf' },
     ]);
-    (storage.delete as jest.Mock).mockImplementation((key: string) =>
+    storageDelete.mockImplementation((key: string) =>
       key === 'a.pdf'
         ? Promise.reject(new Error('s3 down'))
         : Promise.resolve(),
@@ -179,12 +181,12 @@ describe('AdminService.deleteUser', () => {
   });
 
   it('keeps stored files on a soft delete', async () => {
-    const { service, storage, resourceFindMany } = build({
+    const { service, storageDelete, resourceFindMany } = build({
       targetRole: Role.STUDENT,
     });
     await service.deleteUser('target', 'admin');
     expect(resourceFindMany).not.toHaveBeenCalled();
-    expect(storage.delete).not.toHaveBeenCalled();
+    expect(storageDelete).not.toHaveBeenCalled();
   });
 
   it('refuses to delete yourself', async () => {
